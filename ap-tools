@@ -1318,6 +1318,8 @@ upgrade_check_dap_client () {
   [[ -n "$UP_PORTAL_HOST" && -n "$UP_ORCH_HOST" ]] || return 0
   if ! dap_api_login; then
     upgrade_stop "the API client can't log in: $DAP_LOGIN_ERROR"
+    echo "        DAP gives the same answer for a wrong ID or secret and for a client that is disabled or has expired. Check the"
+    echo "        client's status and expiry date in the DAP portal."
     print_dap_client_help
     return 0
   fi

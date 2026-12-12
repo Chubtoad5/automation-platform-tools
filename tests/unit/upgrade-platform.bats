@@ -230,6 +230,7 @@ client() { DAP_CLIENT_ID=client-1; DAP_CLIENT_SECRET='s3"cr\et'\''x'; UP_PORTAL_
   client; api '[]'; : > "$FX/token"
   upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]
   grep -q 'failed to validate client credentials' "$FX/out"; grep -q 'ORCHESTRATOR admin role' "$FX/out"
+  grep -q 'disabled or has expired' "$FX/out"; grep -q 'ORCHESTRATOR admin role' "$FX/out"
 }
 @test "a client the orchestrator refuses is stopped, whatever its role is called" {
   client; api '["Our own role"]' 403

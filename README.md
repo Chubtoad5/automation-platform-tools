@@ -933,7 +933,8 @@ Tested: **DAP 2.1.1.0 → 2.1.1.3**, then **DDPC 4.3.0.0 → 4.4.0.0**. Upgrade 
 | Role of the API client | Works for `upgrade dap` |
 |:-----------------------|:------------------------|
 | `Orchestrator Administrator`, `Orchestrator Operational Manager` | Yes |
-| `Portal Administrator`, `Portal Operational Manager` on their own | No. The client can log in, but the orchestrator refuses it |
+| `Portal Administrator`, `Portal Operational Manager`, `Portal Viewer` on their own | No. The client can log in, but the orchestrator refuses it |
+| `Orchestrator Application Admin`, `Orchestrator Viewer` on their own | No. The client can log in, but the orchestrator's upgrade API refuses it |
 
 Dell's installer uploads the bundle to the orchestrator and starts the upgrade there, so the orchestrator decides.
 ap-tools reads the role before anything is changed, and says which one is needed when it's wrong. `upgrade ddpc` needs no client.

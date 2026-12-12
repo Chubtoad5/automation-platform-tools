@@ -929,6 +929,8 @@ dap_api_login () {
   payload=${DAP_TOKEN#*.}; payload=${payload%%.*}; payload=$(tr '_-' '/+' <<< "$payload")
   while (( ${#payload} % 4 )); do payload+="="; done
   DAP_CLIENT_ROLES=$(base64 -d <<< "$payload" 2>/dev/null | jq -r '(.roles // []) | join("|")' 2>/dev/null || true)
+  DAP_ROLE_TEXT=${DAP_CLIENT_ROLES//|/, }
+  DAP_ROLE_TEXT=${DAP_ROLE_TEXT:-not named in its token}
 }
 
 dap_api_get () {
@@ -945,8 +947,9 @@ print_dap_client_help () {
 
 dap_client_role_ok () {
   # dap_client_role_ok - 0 when the client has a role that may upgrade DAP, 1 when it only has ones that may not, 2 when it
-  # has a role this ap-tools doesn't know (a custom one)
+  # has a role this ap-tools doesn't know (a custom one), or the token names none
   local r unknown=0 roles=()
+  [[ -n "$DAP_CLIENT_ROLES" ]] || return 2
   IFS='|' read -ra roles <<< "$DAP_CLIENT_ROLES"
   for r in "${roles[@]}"; do
     case "$r" in
@@ -1320,22 +1323,22 @@ upgrade_check_dap_client () {
   fi
   dap_client_role_ok || rc=$?
   if [[ $rc -eq 1 ]]; then
-    upgrade_stop "the API client may not upgrade DAP. Its role: ${DAP_CLIENT_ROLES//|/, }."
+    upgrade_stop "the API client may not upgrade DAP. Its role: $DAP_ROLE_TEXT."
     print_dap_client_help
     return 0
   fi
   out=$(dap_api_get "/api/v2/endpoints")
   code=$(tail -n 1 <<< "$out")
   if [[ "$code" != "200" ]]; then
-    upgrade_stop "the orchestrator refuses the API client (HTTP $code). Its role: ${DAP_CLIENT_ROLES//|/, }."
+    upgrade_stop "the orchestrator refuses the API client (HTTP $code). Its role: $DAP_ROLE_TEXT."
     print_dap_client_help
     return 0
   fi
   if [[ $rc -eq 2 ]]; then
-    upgrade_warn "the API client logs in, but whether its role may upgrade DAP isn't known: ${DAP_CLIENT_ROLES//|/, }."
+    upgrade_warn "the API client logs in, but whether its role may upgrade DAP isn't known: $DAP_ROLE_TEXT."
     print_dap_client_help
   else
-    upgrade_ok "the API client logs in, role: ${DAP_CLIENT_ROLES//|/, }"
+    upgrade_ok "the API client logs in, role: $DAP_ROLE_TEXT"
   fi
   local busy jobs
   busy=$(dap_api_get "/api/v3.1/executions?status=started&_include=workflow_id,deployment_id" | head -n -1 | jq -r '[.items[]? | "\(.workflow_id) on \(.deployment_id)"] | .[0:5] | join(", ")' 2>/dev/null || true)
@@ -1719,9 +1722,9 @@ run_upgrade_platform () {
   UPGRADE_STOPS=0; UPGRADE_WARNINGS=0
   VERIFY_DEADLINE=$(( $(date +%s) + UPGRADE_VERIFY_TIMEOUT ))
   if [[ "$UPGRADE_VERSION" == "verify" ]]; then
-    "run_verify_$UPGRADE_TYPE"
+    "run_verify_$UPGRADE_TARGET"
   else
-    "run_upgrade_$UPGRADE_TYPE"
+    "run_upgrade_$UPGRADE_TARGET"
   fi
 }
 

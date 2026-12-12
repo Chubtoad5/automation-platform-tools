@@ -238,6 +238,12 @@ client() { DAP_CLIENT_ID=client-1; DAP_CLIENT_SECRET='s3"cr\et'\''x'; UP_PORTAL_
   client; api '["Our own role"]'
   upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 0 ]; [ "$UPGRADE_WARNINGS" -eq 1 ]
 }
+@test "a token that names no role isn't refused for it: the orchestrator decides" {
+  client; api '[]'
+  upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 0 ]; [ "$UPGRADE_WARNINGS" -eq 1 ]
+  api '[]' 403
+  upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]
+}
 @test "no client set: stops and explains which one to make" {
   DAP_CLIENT_ID=""; DAP_CLIENT_SECRET=""
   upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]; grep -q 'ORCHESTRATOR admin role' "$FX/out"
@@ -427,6 +433,34 @@ ready_ddpc() {
   VERIFY_DEADLINE=0; run run_verify_ddpc < /dev/null; [ "$status" -eq 1 ]; [[ "$output" == *"isn't offered to 4.3.0.5"* ]]
   echo '{"data": [{"version": "4.4.0.0"}]}' > "$FX/offered"
   run run_verify_ddpc < /dev/null; [ "$status" -eq 0 ]; [[ "$output" == *"edge-1: 4.3.0.5"* ]]; [[ "$output" != *"edge-2: "* ]]
+}
+
+# --- the command line ---
+@test "each target and 'verify' reach their own function" {
+  ddpc_kube_env() { :; }; ensure_bundle_prereqs() { :; }
+  local f; for f in run_upgrade_dap run_upgrade_ddpc run_verify_dap run_verify_ddpc; do eval "$f() { echo called-$f; }"; done
+  UPGRADE_TYPE=""
+  for f in dap ddpc; do
+    UPGRADE_TARGET=$f; UPGRADE_VERSION=""; [ "$(run_upgrade_platform)" = "called-run_upgrade_$f" ]
+    UPGRADE_VERSION=verify; [ "$(run_upgrade_platform)" = "called-run_verify_$f" ]
+  done
+}
+cli() { run env -u PORTAL_FQDN "$BATS_TEST_DIRNAME/../../ap-tools" "$@"; }
+@test "the whole command line: upgrade dap gets as far as the cluster check" {
+  [ "$(id -u)" -eq 0 ] || skip "ap-tools needs root"
+  stub kubectl 'exit 1'; cd "$FX"; mkdir -p run2; cd run2
+  stub jq; stub bc; stub unzip
+  cli upgrade dap; [ "$status" -eq 1 ]; [[ "$output" == *"can't reach the Kubernetes API"* ]]; [[ "$output" == *"UPGRADE_TARGET: dap"* ]]
+  cli upgrade ddpc verify; [ "$status" -eq 1 ]; [[ "$output" == *"can't reach the Kubernetes API"* ]]
+}
+@test "the command line refuses what doesn't fit" {
+  [ "$(id -u)" -eq 0 ] || skip "ap-tools needs root"
+  cd "$FX"
+  cli upgrade; [ "$status" -eq 1 ]; [[ "$output" == *"dap, ddpc or rke2"* ]]
+  cli upgrade dap -registry reg.example.com:443 u p; [ "$status" -eq 1 ]; [[ "$output" == *"doesn't take '-registry'"* ]]
+  cli upgrade ddpc verify -registry reg.example.com:443 u p; [ "$status" -eq 1 ]; [[ "$output" == *"doesn't take '-registry'"* ]]
+  cli upgrade dap install rke2; [ "$status" -eq 1 ]; [[ "$output" == *"cannot be used with 'install"* ]]
+  cli upgrade rke2; [ "$status" -eq 1 ]; [[ "$output" == *"requires a node type"* ]]
 }
 
 # --- the two install commands and uninstall ---

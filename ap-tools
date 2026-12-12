@@ -1,5 +1,5 @@
 #!/bin/bash
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 # --- OPTIONAL INPUTS FILE (inputs.env) --- #
 # If an inputs file exists it is sourced BEFORE the defaults below. The file itself
@@ -45,6 +45,12 @@ user_set_dns_remove_dotnet="${DNS_REMOVE_DOTNET+x}"
 user_set_rke2_version="${RKE2_VERSION:+x}"
 # D14 (spec 30): an unset PROMETHEUS_STORAGE_CLASS follows the cluster when there's no 'longhorn' class
 user_set_prometheus_sc="${PROMETHEUS_STORAGE_CLASS:+x}"
+# Spec 33: 'upgrade dap|ddpc' read these from the running DAP, and stop when you set something else
+user_set_portal_fqdn="${PORTAL_FQDN:+x}"
+user_set_orchestrator_fqdn="${ORCHESTRATOR_FQDN:+x}"
+user_set_cookie_domain="${PORTAL_COOKIE_DOMAIN:+x}"
+user_set_ingress_class="${PORTAL_INGRESS_CLASS_NAME:+x}"
+user_set_ddpc_timeout="${DDPC_INSTALL_TIMEOUT:+x}"
 
 # --- USER DEFINED CONFIGURATION VARIABLES --- #
 # Every variable in this section is override-friendly (VAR="${VAR:-default}"): set it
@@ -115,6 +121,15 @@ DDPC_LOG_LEVEL="${DDPC_LOG_LEVEL:-}"                     # set to DEBUG to make 
 DDPC_REQUIRED_CPU_HEADROOM="${DDPC_REQUIRED_CPU_HEADROOM:-2}"        # cores of allocatable-minus-requested CPU the cluster must have free before staging DDPC
 DDPC_REQUIRED_MEM_HEADROOM_GB="${DDPC_REQUIRED_MEM_HEADROOM_GB:-4}"  # GB of allocatable-minus-requested memory the cluster must have free before staging DDPC
 DDPC_REQUIRED_DISK_GB="${DDPC_REQUIRED_DISK_GB:-30}"     # free disk (GB) under ap-install/: 6GB zip + 6GB extraction + ~9GB docker load (transient) + ~9GB of DDPC images pulled into containerd (measured 2026-09-10: +23GB on the node)
+
+# Upgrade Variables - used by 'upgrade dap' and 'upgrade ddpc' (spec 33)
+DAP_CLIENT_ID="${DAP_CLIENT_ID:-}"                       # API client 'upgrade dap' uses. Create it in the DAP portal with an ORCHESTRATOR role: 'Orchestrator Administrator' or 'Orchestrator Operational Manager'. A portal role alone doesn't work
+DAP_CLIENT_SECRET="${DAP_CLIENT_SECRET:-}"               # that client's secret. Written to dap-upgrade-cmd.txt, which only root can read
+UPGRADE_BACKUP_CONFIRMED="${UPGRADE_BACKUP_CONFIRMED:-false}"  # true = you have a backup other than a recent Velero one (e.g. a snapshot of every node, taken while they were shut down)
+UPGRADE_BACKUP_MAX_AGE_HOURS="${UPGRADE_BACKUP_MAX_AGE_HOURS:-24}"  # how old a Velero backup of both DAP namespaces may be
+UPGRADE_UNTESTED_PATH="${UPGRADE_UNTESTED_PATH:-false}"  # true = allow an upgrade between versions this ap-tools wasn't tested with. Downgrades are always refused
+UPGRADE_VERIFY_TIMEOUT="${UPGRADE_VERIFY_TIMEOUT:-1800}"  # seconds 'upgrade dap|ddpc verify' waits for DAP to settle
+DAP_UPGRADE_REQUIRED_DISK_GB="${DAP_UPGRADE_REQUIRED_DISK_GB:-45}"  # free disk (GB) under ap-install/ to stage the DAP bundle
 
 # Harbor Configuration
 HARBOR_VERSION="${HARBOR_VERSION:-2.15.0}"
@@ -293,9 +308,16 @@ base_dir=$(pwd)
 mgmt_if=$(ip -o -4 addr show | awk -v ip="$MGMT_IP" '$4 ~ "^"ip"/" {print $2; exit}')
 WORKING_DIR="$base_dir/ap-install"
 DDPC_BUNDLE_DIR="$WORKING_DIR/ddpc-bundle"   # install-time extraction of the DDPC zip (sibling of ap-install/bundle)
+UPGRADE_DIR="$WORKING_DIR/upgrade"           # 'upgrade dap|ddpc': one folder per version, e.g. dap-2.1.1.3
+BUNDLE_MARKER=".ap-tools-bundle"             # in an unpacked Dell bundle: the name of the zip it came from (spec 33)
+DAP_TESTED_UPGRADE="2.1.1.0>2.1.1.3"         # the upgrades this release was tested with, from>to
+DDPC_TESTED_UPGRADE="4.3.0.0>4.4.0.0"
+VERIFY_INTERVAL=15
+VERIFY_OS_FROM=""
 DNS_SERVER_DIR="$WORKING_DIR/ap-utilities/dns"   # technitium_dns_installer.sh, its save archive and the generated zone template
 UPGRADE_MODE=0
 VERSION_MODE=0
+UPGRADE_TARGET=""   # rke2, dap or ddpc
 UPGRADE_TYPE=""
 UPGRADE_VERSION=""
 REGISTRY_MODE=0
@@ -364,7 +386,7 @@ export IMAGE_PULL_PUSH_REF INSTALL_PACKAGES_REF
 
 usage() {
     cat << EOF
-Usage: $SCRIPT_NAME [install rke2|ap-bundle|ddpc-bundle|harbor|swfs|dns-server|velero|monitoring] [uninstall rke2|ap-bundle|ddpc-bundle|harbor|swfs|dns-server|velero|monitoring [--purge-cache]] [upgrade rke2 [server|agent|both] [stable|<version>]] [offline-prep] [push] [join server|agent [server-fqdn] [join-token-string]] [config hostname|static-ip ...] [version] [-tls-san [server-fqdn-ip]] [-registry [registry:port username password]]
+Usage: $SCRIPT_NAME [install rke2|ap-bundle|ddpc-bundle|harbor|swfs|dns-server|velero|monitoring] [uninstall rke2|ap-bundle|ddpc-bundle|harbor|swfs|dns-server|velero|monitoring [--purge-cache]] [upgrade dap|ddpc [verify]] [upgrade rke2 [server|agent|both] [stable|<version>]] [offline-prep] [push] [join server|agent [server-fqdn] [join-token-string]] [config hostname|static-ip ...] [version] [-tls-san [server-fqdn-ip]] [-registry [registry:port username password]]
 
 Commands:
   install      : Installs specified component and any dependencies.
@@ -436,14 +458,20 @@ Commands:
                  Used with [install rke2] or [join server]. [server-fqdn-ip] must be a valid IP or FQDN.
         [server-fqdn-ip]
 
-  upgrade      : Upgrades RKE2 cluster nodes using system-upgrade-controller.
-                 Delegates to rke2_installer.sh. Only supports rke2 at this time.
-    [rke2]       Upgrade target. Only 'rke2' is supported.
+  upgrade      : Upgrades Dell Automation Platform, its DDPC add-on, or the RKE2 cluster's nodes.
+    [dap]        Checks the running DAP, stages the bundle in AP_BUNDLE_URL and outputs the upgrade command. Like
+                 [install ap-bundle] it doesn't run it. Run it on a server node of the cluster. Needs DAP_CLIENT_ID and
+                 DAP_CLIENT_SECRET: an API client made in the DAP portal with an ORCHESTRATOR role, 'Orchestrator
+                 Administrator' or 'Orchestrator Operational Manager'. A portal role alone doesn't work.
+    [ddpc]       The same for the DDPC add-on and DDPC_BUNDLE_URL. Upgrade DAP first. Needs no API client. Leave out
+                 [-registry] unless DDPC was installed with it. Doesn't upgrade DDPC endpoint clusters.
+      [verify]   After the command has finished: waits until DAP has settled and checks it. Changes nothing.
+    [rke2]       Upgrades RKE2 with system-upgrade-controller, through rke2_installer.sh.
       [server|agent|both]  Nodes to upgrade: server (control-plane), agent (workers), or both.
       [stable|<version>]   Target version: 'stable' for latest, or specific version (e.g. v1.35.10+rke2r1).
                            One Kubernetes minor version at a time: 'stable' is refused when it's further ahead.
 
-  -registry    : Used with [install rke2], [install ap-bundle], [install ddpc-bundle], [push], and [upgrade rke2] to provide a valid registry and credentials.
+  -registry    : Used with [install rke2], [install ap-bundle], [install ddpc-bundle], [push], [upgrade rke2] and [upgrade ddpc] to provide a valid registry and credentials.
     [registry:port username password]
 
   version      : Prints this ap-tools version and the release of each sub-tool it fetches, and the releases an
@@ -478,6 +506,7 @@ display_args() {
     echo "  JOIN_TOKEN: $JOIN_TOKEN"  # secret-lint: ok text first, so echo reads no option; masking the token is on the backlog (spec 21, Q10)
     echo "  PUSH_MODE: $PUSH_MODE"
     echo "  UPGRADE_MODE: $UPGRADE_MODE"
+    echo "  UPGRADE_TARGET: $UPGRADE_TARGET"
     echo "  UPGRADE_TYPE: $UPGRADE_TYPE"
     echo "  UPGRADE_VERSION: $UPGRADE_VERSION"
     echo "  REGISTRY_MODE: $REGISTRY_MODE"
@@ -553,6 +582,11 @@ mask_secret () {
         esc=$(dq_escape "$REG_PASS")
         [[ "$esc" != "$REG_PASS" ]] && text="${text//"$esc"/********}"
         text="${text//"$REG_PASS"/********}"
+    fi
+    # 'upgrade dap' writes the API client's secret in a command, in single quotes (spec 33)
+    if [[ -n "${DAP_CLIENT_SECRET:-}" ]]; then
+        text="${text//"${DAP_CLIENT_SECRET//\'/\'\\\'\'}"/********}"
+        text="${text//"$DAP_CLIENT_SECRET"/********}"
     fi
     printf '%s\n' "$text"
 }
@@ -735,6 +769,910 @@ run_upgrade_rke2 () {
   CNI_TYPE=$CNI_TYPE RKE2_DATA=$RKE2_DATA DEBUG=$DEBUG ./rke2_installer.sh "${upgrade_cmd[@]}"
   cd $base_dir
   echo "  RKE2 upgrade completed"
+}
+
+# --- Upgrading DAP and the DDPC add-on (spec 33) --- #
+# 'upgrade dap' and 'upgrade ddpc' check the running platform, stage Dell's bundle in a folder of its own and write the
+# install-upgrade.sh command. Like the two install commands they never run it. 'upgrade <dap|ddpc> verify' checks the
+# result afterwards and changes nothing. Upgrading a DDPC endpoint cluster isn't part of this.
+
+upgrade_ok () { echo "  OK    $1"; }
+upgrade_warn () { echo "  WARN  $1"; shift; local l; for l in "$@"; do echo "        $l"; done; UPGRADE_WARNINGS=$((UPGRADE_WARNINGS + 1)); }
+upgrade_stop () { echo "  STOP  $1"; shift; local l; for l in "$@"; do echo "        $l"; done; UPGRADE_STOPS=$((UPGRADE_STOPS + 1)); }
+
+upgrade_end_checks () {
+  # All failures are listed together; this ends the run when there was one.
+  [[ $UPGRADE_STOPS -eq 0 ]] && return 0
+  echo ""
+  echo "Error: $UPGRADE_STOPS check(s) stop this upgrade (STOP above). No command was written and the platform wasn't changed."
+  exit 1
+}
+
+norm_version () {
+  # norm_version <text> - prints X.Y.Z.W for the ways Dell writes a version: 2.1.1.3, 2.1.1-3-<hash>, 4.4.0-<hash>,
+  # or a file name that holds one. Prints nothing when there's none.
+  local re='([0-9]+)\.([0-9]+)\.([0-9]+)(\.([0-9]+)|-([0-9]+)-)?'
+  [[ "$1" =~ $re ]] || return 0
+  echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.${BASH_REMATCH[5]:-${BASH_REMATCH[6]:-0}}"
+}
+
+version_lt () {
+  # version_lt A B - true when A is older than B
+  [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" == "$1" ]]
+}
+
+dell_bundle_version () {
+  # dell_bundle_version <unpacked bundle dir> - the version of the chart inside it, normalised; nothing when unreadable
+  local tgz name
+  for name in native-edge-orchestrator dell-distributed-private-cloud; do
+    for tgz in "$1"/.resources/neo/"$name"-*.tgz "$1"/.resources/"$name"-*.tgz; do
+      [[ -f "$tgz" ]] || continue
+      norm_version "$(tar -xzOf "$tgz" "$name/Chart.yaml" 2>/dev/null | awk '/^appVersion:/ {gsub(/["'"'"']/, "", $2); print $2; exit}' || true)"
+      return 0
+    done
+  done
+}
+
+dell_bundle_current () {
+  # dell_bundle_current <dir> <zip file name> - true when <dir> holds the unpacked <zip> (F1, spec 33). Trees unpacked by
+  # ap-tools before v2.1.0 have no marker, so their own version is compared with the one in the zip's name.
+  local dir="$1" zip_name="$2" have want
+  [[ -f "$dir/install-upgrade.sh" ]] || return 1
+  if [[ -f "$dir/$BUNDLE_MARKER" ]]; then
+    [[ "$(cat "$dir/$BUNDLE_MARKER")" == "$zip_name" ]]
+    return
+  fi
+  have=$(dell_bundle_version "$dir")
+  want=$(norm_version "$zip_name")
+  [[ -z "$have" || -z "$want" || "$have" == "$want" ]]
+}
+
+unhealthy_pods () {
+  # unhealthy_pods [--ready] <namespace>... - one "<namespace>/<pod> (<reason>)" per unhealthy pod. With --ready a running
+  # pod whose containers aren't all ready counts too. A failed pod of a Job that has since completed doesn't count (F3,
+  # spec 33): Dell's jobs retry, and Kubernetes keeps the failed attempts listed. Nor does a pod being deleted.
+  # Returns 1 when the cluster can't be read, so that an API error never looks like "all healthy".
+  local strict=false ns pods jobs
+  [[ "$1" == "--ready" ]] && { strict=true; shift; }
+  for ns in "$@"; do
+    pods=$(kubectl get pods -n "$ns" -o json 2>/dev/null) || return 1
+    jobs=$(kubectl get jobs -n "$ns" -o json 2>/dev/null) || return 1
+    jq -r --argjson strict "$strict" --slurpfile jobs <(printf '%s' "$jobs") '
+      ([$jobs[0].items[]? | select(any(.status.conditions[]?; .type == "Complete" and .status == "True")) | .metadata.name]) as $done
+      | .items[]? | select(.metadata.deletionTimestamp == null) | . as $p
+      | ([.metadata.ownerReferences[]? | select(.kind == "Job") | .name] | first) as $job
+      | ([(.status.initContainerStatuses // [])[], (.status.containerStatuses // [])[]]) as $cs
+      | ([$cs[] | .state.waiting.reason? // empty | select(. != "PodInitializing" and . != "ContainerCreating")] | first) as $wait
+      | (if .status.phase == "Succeeded" then null
+         elif .status.phase == "Failed" then (if $job != null and ($done | index($job)) != null then null else (.status.reason // "Error") end)
+         elif .status.phase == "Pending" then ($wait // "Pending")
+         elif $wait != null then $wait
+         elif any(.status.containerStatuses[]?; (.state.terminated.exitCode? // 0) != 0) then "Error"
+         elif $strict and $job == null and any(.status.containerStatuses[]?; .ready | not) then "not ready"
+         elif .status.phase != "Running" then (.status.phase // "Unknown")
+         else null end) as $why
+      | select($why != null) | "\($p.metadata.namespace)/\($p.metadata.name) (\($why))"' <<< "$pods" || return 1
+  done
+}
+
+helm_release_info () {
+  # helm_release_info <release> <namespace> - "<status> <app version>" of its latest revision; nothing when not installed
+  "$UPGRADE_HELM" history "$1" -n "$2" --max 1 -o json 2>/dev/null | jq -r '.[-1] | "\(.status) \(.app_version)"' 2>/dev/null || true
+}
+
+helm_value () {
+  # helm_value <release> <namespace> <jq path> - one value the release was installed with. The rest, secrets included,
+  # never leaves the pipe.
+  "$UPGRADE_HELM" get values "$1" -n "$2" -o json 2>/dev/null | jq -r "($3) // empty" 2>/dev/null || true
+}
+
+curl_secret () {
+  # curl_secret <curl config lines> <curl args...> - what's secret goes to curl on stdin, so it never shows in the process
+  # list. Dell's own installer uses -k for the same addresses: they usually have DAP's own CA.
+  local cfg="$1"; shift
+  printf '%s\n' "$cfg" | curl -sk --connect-timeout 10 --max-time 60 -K - "$@" 2>/dev/null || true
+}
+
+curl_quote () {
+  # curl_quote <value> - <value> quoted for a curl config file
+  local v=${1//\\/\\\\}
+  printf '"%s"' "${v//\"/\\\"}"
+}
+
+dap_api_login () {
+  # Logs the API client in at the portal. Sets DAP_TOKEN and DAP_CLIENT_ROLES; returns 1 with DAP_LOGIN_ERROR on failure.
+  local org body cfg payload
+  DAP_TOKEN=""; DAP_CLIENT_ROLES=""; DAP_LOGIN_ERROR=""
+  org=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret bootstrap-client-secret -o jsonpath='{.data.CLIENT_ORG_ID}' 2>/dev/null | base64 -d 2>/dev/null || true)
+  cfg="data-urlencode = $(curl_quote "client_id=$DAP_CLIENT_ID")"$'\n'"data-urlencode = $(curl_quote "client_secret=$DAP_CLIENT_SECRET")"
+  body=$(curl_secret "$cfg" --data-urlencode "grant_type=client_credentials" --data-urlencode "org_id=$org" "https://$UP_PORTAL_HOST/api/v1/oidc/token")
+  DAP_TOKEN=$(jq -r '.access_token? // empty' <<< "$body" 2>/dev/null || true)
+  if [[ -z "$DAP_TOKEN" ]]; then
+    DAP_LOGIN_ERROR=$(jq -r '[.error?, .error_description?, .message?] | map(select(. != null and . != "")) | unique | join(": ")' <<< "$body" 2>/dev/null || true)
+    [[ -n "$DAP_LOGIN_ERROR" ]] || DAP_LOGIN_ERROR="no usable answer from https://$UP_PORTAL_HOST/api/v1/oidc/token"
+    return 1
+  fi
+  # The token names the client's roles
+  payload=${DAP_TOKEN#*.}; payload=${payload%%.*}; payload=$(tr '_-' '/+' <<< "$payload")
+  while (( ${#payload} % 4 )); do payload+="="; done
+  DAP_CLIENT_ROLES=$(base64 -d <<< "$payload" 2>/dev/null | jq -r '(.roles // []) | join("|")' 2>/dev/null || true)
+}
+
+dap_api_get () {
+  # dap_api_get <path> - GET on the orchestrator's API; prints the body, then the HTTP status on a line of its own
+  curl_secret "header = $(curl_quote "Authorization: $DAP_TOKEN")" -H "tenant: default_tenant" -w '\n%{http_code}\n' "https://$UP_ORCH_HOST$1"
+}
+
+print_dap_client_help () {
+  echo "        The upgrade needs an API client with an ORCHESTRATOR admin role, not a portal one. Create it in the DAP portal"
+  echo "        with the role 'Orchestrator Administrator' or 'Orchestrator Operational Manager', then set DAP_CLIENT_ID and"
+  echo "        DAP_CLIENT_SECRET. A client with only 'Portal Administrator' or 'Portal Operational Manager' can log in, but"
+  echo "        the orchestrator refuses it."
+}
+
+dap_client_role_ok () {
+  # dap_client_role_ok - 0 when the client has a role that may upgrade DAP, 1 when it only has ones that may not, 2 when it
+  # has a role this ap-tools doesn't know (a custom one)
+  local r unknown=0 roles=()
+  IFS='|' read -ra roles <<< "$DAP_CLIENT_ROLES"
+  for r in "${roles[@]}"; do
+    case "$r" in
+      "Orchestrator Administrator"|"Orchestrator Operational Manager"|SuperAdmin) return 0 ;;
+      "Portal Administrator"|"Portal Operational Manager"|"Portal Viewer"|"Orchestrator Viewer"|"Orchestrator Application Admin") ;;
+      *) unknown=1 ;;
+    esac
+  done
+  [[ $unknown -eq 1 ]] && return 2
+  return 1
+}
+
+upgrade_read_cluster () {
+  # The values the running platform was set up with. They're used instead of ap-tools' own defaults, which come from this
+  # host's name and BASE_DOMAIN (F6, spec 33).
+  UP_ORCH_HOST=$(helm_value native-edge-orchestrator "$ORCHESTRATOR_NAMESPACE" '.global.ingress.fqdn')
+  UP_PORTAL_HOST=$(helm_value dap-portal "$PORTAL_NAMESPACE" '.global.ingress.fqdn')
+  UP_COOKIE_DOMAIN=$(helm_value dap-portal "$PORTAL_NAMESPACE" '.global.cookie_domain')
+  UP_INGRESS_CLASS=$(helm_value dap-portal "$PORTAL_NAMESPACE" '."dsp-portal-nginx-chart".ingress.ingressClassName')
+  UP_IP_MODE=$(helm_value dap-portal "$PORTAL_NAMESPACE" '.global.ip_mode')
+  local missing=()
+  [[ -n "$UP_ORCH_HOST" ]] || missing+=("the orchestrator's host name")
+  [[ -n "$UP_PORTAL_HOST" ]] || missing+=("the portal's host name")
+  [[ -n "$UP_COOKIE_DOMAIN" ]] || missing+=("the cookie domain")
+  [[ -n "$UP_INGRESS_CLASS" || "$UP_IP_MODE" == "true" ]] || missing+=("the ingress class")
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    local IFS=,
+    upgrade_stop "couldn't read from the running DAP: ${missing[*]}." "These are read from the Helm releases' values; a wrong one would break sign-in."
+    return 0
+  fi
+  upgrade_ok "read from the running DAP: portal $UP_PORTAL_HOST, orchestrator $UP_ORCH_HOST, cookie domain $UP_COOKIE_DOMAIN, ingress class ${UP_INGRESS_CLASS:-none (IP mode)}"
+  upgrade_same_setting PORTAL_FQDN "$user_set_portal_fqdn" "$PORTAL_FQDN" "$UP_PORTAL_HOST"
+  upgrade_same_setting ORCHESTRATOR_FQDN "$user_set_orchestrator_fqdn" "$ORCHESTRATOR_FQDN" "$UP_ORCH_HOST"
+  upgrade_same_setting PORTAL_COOKIE_DOMAIN "$user_set_cookie_domain" "$PORTAL_COOKIE_DOMAIN" "$UP_COOKIE_DOMAIN"
+  upgrade_same_setting PORTAL_INGRESS_CLASS_NAME "$user_set_ingress_class" "$PORTAL_INGRESS_CLASS_NAME" "$UP_INGRESS_CLASS"
+}
+
+upgrade_same_setting () {
+  # upgrade_same_setting <name> <set by the user?> <value> <the cluster's value>
+  [[ -z "$2" || "$3" == "$4" ]] || upgrade_stop "you set $1=$3, but the running DAP uses $4." "Unset $1 (check inputs.env too), or run this on the right cluster."
+}
+
+upgrade_check_cluster () {
+  # Checks 1 and 2: this host, the nodes and DAP's two releases. Ends the run when the rest can't be checked at all.
+  if ! kubectl get nodes >/dev/null 2>&1; then
+    upgrade_stop "can't reach the Kubernetes API from here. Run this on a server node of the DAP cluster."
+    upgrade_end_checks
+  fi
+  UPGRADE_HELM=$(ddpc_helm_bin)
+  if [[ -z "$UPGRADE_HELM" ]]; then
+    upgrade_stop "helm isn't installed on this host; Dell's installer needs it."
+    upgrade_end_checks
+  fi
+  local not_ready
+  not_ready=$(kubectl get nodes --no-headers 2>/dev/null | awk '$2 !~ /^Ready/ || $2 ~ /SchedulingDisabled/ {print $1" ("$2")"}' | xargs)
+  if [[ -n "$not_ready" ]]; then
+    upgrade_stop "node(s) not ready: $not_ready"
+  else
+    upgrade_ok "every node is Ready"
+  fi
+  UP_DAP_INFO=$(helm_release_info native-edge-orchestrator "$ORCHESTRATOR_NAMESPACE")
+  UP_PORTAL_INFO=$(helm_release_info dap-portal "$PORTAL_NAMESPACE")
+  UP_DDPC_INFO=$(helm_release_info dell-distributed-private-cloud "$ORCHESTRATOR_NAMESPACE")
+  UP_DAP_VERSION=$(norm_version "${UP_DAP_INFO#* }")
+  UP_DDPC_VERSION=$(norm_version "${UP_DDPC_INFO#* }")
+  if [[ -z "$UP_DAP_VERSION" || -z "$UP_PORTAL_INFO" ]]; then
+    upgrade_stop "Dell Automation Platform isn't installed here (looked in $ORCHESTRATOR_NAMESPACE and $PORTAL_NAMESPACE)." \
+      "For a new install use 'install ap-bundle'. If yours has other namespaces, set ORCHESTRATOR_NAMESPACE and PORTAL_NAMESPACE."
+    upgrade_end_checks
+  fi
+}
+
+upgrade_check_release () {
+  # upgrade_check_release <label> "<status> <version>"
+  if [[ "${2%% *}" == "deployed" ]]; then
+    upgrade_ok "$1 $(norm_version "${2#* }") is deployed"
+  else
+    upgrade_stop "$1's Helm release is '${2%% *}', not 'deployed'." \
+      "pending-*: an install or upgrade is still running, or was cut off. failed: the last one didn't finish. Sort that out first."
+  fi
+}
+
+upgrade_check_version () {
+  # upgrade_check_version <label> <installed> <bundle> <tested path> <setting> - checks 3 and 4. Exits 0 when there's nothing to do.
+  local label="$1" from="$2" to="$3" tested="$4" setting="$5"
+  if [[ "$from" == "$to" ]]; then
+    echo ""
+    echo "$label $from is already installed, which is the version of this bundle. Nothing to do."
+    echo "  For another version, set $setting to its bundle."
+    exit 0
+  fi
+  if version_lt "$to" "$from"; then
+    upgrade_stop "this bundle is $label $to, older than the installed $from." \
+      "Dell's installer would go ahead and downgrade; ap-tools never does. Point $setting at a newer bundle."
+  elif [[ "$from>$to" == "$tested" ]]; then
+    upgrade_ok "$label $from to $to, a tested upgrade"
+  elif [[ "${UPGRADE_UNTESTED_PATH,,}" == "true" ]]; then
+    upgrade_warn "$label $from to $to hasn't been tested with this ap-tools (UPGRADE_UNTESTED_PATH=true)"
+  else
+    upgrade_stop "$label $from to $to hasn't been tested with this ap-tools (tested: ${tested/>/ to })." \
+      "Check with Dell that this upgrade is supported, then set UPGRADE_UNTESTED_PATH=true."
+  fi
+}
+
+upgrade_check_health () {
+  # Checks 6, 7, 8: pods, Longhorn volumes, the portal's database
+  local bad
+  if ! bad=$(unhealthy_pods --ready kube-system "$PORTAL_NAMESPACE" "$ORCHESTRATOR_NAMESPACE"); then
+    upgrade_stop "couldn't read the pods from Kubernetes."
+  elif [[ -n "$bad" ]]; then
+    upgrade_stop "$(wc -l <<< "$bad") unhealthy pod(s):" "$(head -n 10 <<< "$bad" | paste -sd ',' | sed 's/,/, /g')"
+  else
+    upgrade_ok "every pod in kube-system, $PORTAL_NAMESPACE and $ORCHESTRATOR_NAMESPACE is healthy"
+  fi
+  bad=$(unhealthy_volumes)
+  if [[ -n "$bad" ]]; then
+    upgrade_stop "Longhorn volume(s) not healthy: $bad" "Wait for them to rebuild, or fix them, first."
+  else
+    upgrade_ok "no degraded or faulted Longhorn volume"
+  fi
+  if portal_db_primary_ok; then
+    upgrade_ok "the portal's database has the right primary"
+  else
+    upgrade_stop "the portal's database primary isn't postgresql-postgresql-0, so nobody can sign in." \
+      "See 'The portal's database has the wrong primary' in the README."
+  fi
+}
+
+unhealthy_volumes () {
+  # Longhorn volumes in use that aren't healthy. A detached volume reports 'unknown', which is normal.
+  kubectl get crd volumes.longhorn.io >/dev/null 2>&1 || return 0
+  kubectl get volumes.longhorn.io -A -o json 2>/dev/null | jq -r '[.items[]? | select(.status.robustness == "degraded" or .status.robustness == "faulted") | "\(.status.kubernetesStatus.pvcName // .metadata.name) (\(.status.robustness))"] | join(", ")' || echo "unreadable"
+}
+
+portal_db_primary_ok () {
+  # On a multi-node DAP, sign-in only works while postgresql-postgresql-0 is the primary (seen on 2.1.1.0). A standby holds
+  # a standby.signal file. Only a clear "standby" counts as wrong; a single-node DAP has one database pod.
+  local replicas
+  replicas=$(kubectl -n "$PORTAL_NAMESPACE" get statefulset postgresql-postgresql -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+  [[ "${replicas:-1}" -gt 1 ]] || return 0
+  ! kubectl -n "$PORTAL_NAMESPACE" exec postgresql-postgresql-0 -c postgresql -- test -f /bitnami/postgresql/data/standby.signal >/dev/null 2>&1
+}
+
+maintenance_mode_on () {
+  [[ "$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get configmap nginx-gw-maintenance-config -o jsonpath='{.data.maintenanceMode}' 2>/dev/null || true)" == "true" ]]
+}
+
+registry_login_code () {
+  # registry_login_code <host:port> <user> <password> - the HTTP status of a login, 000 when unreachable
+  local code
+  code=$(curl_secret "user = $(curl_quote "$2:$3")" -o /dev/null -w '%{http_code}' "https://$1/v2/")
+  echo "${code:-000}"
+}
+
+upgrade_check_registry_secret () {
+  # upgrade_check_registry_secret <label> <url> <user> <password>
+  local host="${2#*//}" code
+  host="${host%%/*}"
+  code=$(registry_login_code "$host" "$3" "$4")
+  case "$code" in
+    200) upgrade_ok "$1 works with the registry $host" ;;
+    401|403) upgrade_stop "the registry $host refuses $1 (HTTP $code)." "New pods couldn't pull their images. Renew the password in that secret first." ;;
+    *) upgrade_stop "the registry https://$host/v2/ doesn't answer (HTTP $code)." ;;
+  esac
+}
+
+upgrade_check_disk () {
+  # upgrade_check_disk <GB needed> <setting> - what's already staged for this version isn't needed again
+  local free
+  free=$(df -BG --output=avail "$WORKING_DIR" 2>/dev/null | awk 'NR==2 {gsub("G","",$1); print $1}')
+  if (( ${free:-0} < $1 )); then
+    upgrade_stop "${free:-0} GB free under $WORKING_DIR; this needs $1 GB ($2)."
+  else
+    upgrade_ok "$free GB free under $WORKING_DIR"
+  fi
+}
+
+upgrade_check_memory () {
+  # Warn only: an upgrade runs old and new pods side by side, and Dell's upgrade path checks no resources.
+  local low
+  low=$(kubectl top nodes --no-headers 2>/dev/null | awk '{m=$4; u=$5; gsub("Mi","",m); gsub("%","",u); if (u > 0) {f=(m*100/u-m)/1024; if (f < 8) printf "%s %.0f GB, ", $1, f}}' || true)
+  [[ -z "$low" ]] || upgrade_warn "little free memory: ${low%, }. Old and new pods run side by side during the upgrade." \
+    "A three-node cluster with 24 GB a node went down to 8 GB free."
+}
+
+upgrade_check_address () {
+  # Warn when the orchestrator's name doesn't lead to this cluster: the 16 GB bundle is uploaded through it.
+  local resolved ours
+  resolved=$(getent ahostsv4 "$UP_ORCH_HOST" 2>/dev/null | awk '{print $1; exit}' || true)
+  ours=$( { kubectl -n "$ORCHESTRATOR_NAMESPACE" get ingress -o jsonpath='{range .items[*].status.loadBalancer.ingress[*]}{.ip}{"\n"}{end}'; kubectl get nodes -o jsonpath='{range .items[*].status.addresses[?(@.type=="InternalIP")]}{.address}{"\n"}{end}'; } 2>/dev/null | sort -u | xargs || true)
+  if [[ -z "$resolved" ]]; then
+    upgrade_stop "$UP_ORCH_HOST doesn't resolve on this host. Dell's installer uploads the bundle to it."
+  elif [[ " $ours " != *" $resolved "* ]]; then
+    upgrade_warn "$UP_ORCH_HOST leads to $resolved, not to this cluster ($ours). Dell's installer uploads about 16 GB through it." \
+      "If that's a reverse proxy, it may refuse or slow the upload. A line in this host's /etc/hosts for the run avoids it."
+  fi
+}
+
+upgrade_check_backup () {
+  # Check 16. Runs after the others have passed, because it may ask. Dell's installer can't undo an upgrade.
+  local found
+  if kubectl get crd backups.velero.io >/dev/null 2>&1; then
+    found=$(kubectl get backups.velero.io -A -o json 2>/dev/null | jq -r --arg o "$ORCHESTRATOR_NAMESPACE" --arg p "$PORTAL_NAMESPACE" --argjson h "$UPGRADE_BACKUP_MAX_AGE_HOURS" '
+      [.items[]? | select(.status.phase == "Completed" and ((.status.errors // 0) == 0))
+        | select((.spec.includedNamespaces // ["*"]) as $i | ($i | length) == 0 or ($i | index("*")) != null or (($i | index($o)) != null and ($i | index($p)) != null))
+        | select((.spec.excludedNamespaces // []) as $e | ($e | index($o)) == null and ($e | index($p)) == null)
+        | select((.spec.includedResources // []) as $r | ($r | length) == 0 or ($r | index("*")) != null)
+        | select(.spec.labelSelector == null)
+        | select((now - (.status.completionTimestamp | fromdateiso8601)) < $h * 3600)]
+      | sort_by(.status.completionTimestamp) | last | if . == null then empty else "\(.metadata.name), finished \(.status.completionTimestamp)" end' 2>/dev/null || true)
+  fi
+  if [[ -n "${found:-}" ]]; then
+    upgrade_ok "a Velero backup of both DAP namespaces: $found"
+    return 0
+  fi
+  if [[ "${UPGRADE_BACKUP_CONFIRMED,,}" == "true" ]]; then
+    upgrade_ok "you confirmed another backup (UPGRADE_BACKUP_CONFIRMED=true)"
+    return 0
+  fi
+  echo "  No complete Velero backup of $ORCHESTRATOR_NAMESPACE and $PORTAL_NAMESPACE from the last $UPGRADE_BACKUP_MAX_AGE_HOURS hours was found."
+  echo "  Dell's installer can't undo an upgrade. Another way back is a snapshot of every node, taken with all of them shut down."
+  if [[ -t 0 ]]; then
+    local reply=""
+    printf "  Do you have one? Type 'yes' to go on: "
+    read -r reply || reply=""
+    if [[ "$reply" == "yes" ]]; then
+      return 0
+    fi
+  fi
+  upgrade_stop "no backup." "Make one ('Backups before an upgrade' in the README), or set UPGRADE_BACKUP_CONFIRMED=true if you have another."
+  upgrade_end_checks
+}
+
+upgrade_stage_bundle () {
+  # upgrade_stage_bundle <url> <zip name> <label> <dir> - each version has its own folder, so an older tree is never reused
+  # (F1). Unpacked beside it first, so a run cut off halfway doesn't leave something that looks complete.
+  local url="$1" zip_name="$2" label="$3" dir="$4"
+  mkdir -p "$UPGRADE_DIR"
+  if ! dell_bundle_current "$dir" "$zip_name"; then
+    run_debug download_dell_bundle "$url" "$WORKING_DIR/$zip_name" "$label"
+    rm -rf "${dir:?}" "${dir:?}.partial"
+    extract_dell_bundle "$WORKING_DIR/$zip_name" "$dir.partial" "$label"
+    mv "$dir.partial" "$dir"
+  else
+    echo "  $label bundle already unpacked in $dir."
+  fi
+}
+
+upgrade_check_platform_versions () {
+  # upgrade_check_platform_versions <bundle dir> - check 5: the Kubernetes and Helm versions Dell's DAP bundle accepts
+  local matrix="$1/.resources/compatibility.matrix" k8s helm want name have v ok
+  [[ -f "$matrix" ]] || return 0
+  k8s=$(kubectl version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // empty' 2>/dev/null || true)
+  helm=$("$UPGRADE_HELM" version --template '{{.Version}}' 2>/dev/null || true)
+  for name in kube_server helm; do
+    want=$(sed -n "s/^${name}_compatible_versions=\"\(.*\)\".*/\1/p" "$matrix" | head -n 1)
+    [[ "$name" == helm ]] && have="${helm#v}" || have="${k8s#v}"
+    ok=0
+    for v in ${want//,/ }; do
+      # shellcheck disable=SC2254
+      case "$have" in ${v//x/*}) ok=1 ;; esac
+    done
+    if [[ -z "$want" || $ok -eq 1 ]]; then
+      upgrade_ok "$([[ "$name" == helm ]] && echo Helm || echo Kubernetes) $have is one this bundle accepts"
+    else
+      upgrade_stop "$([[ "$name" == helm ]] && echo Helm || echo Kubernetes) ${have:-unknown} isn't one this bundle accepts (${want//,/, })."
+    fi
+  done
+}
+
+write_command_file () {
+  # write_command_file <file> - stdin to a root-only file; stdout gets it with secrets masked (AP-11)
+  rm -f "$1"
+  ( umask 077; cat > "$1" )
+  mask_secret "$(cat "$1")"
+  echo "  (With its secrets, this is in $1, which only root can read. Delete that file when the upgrade is done.)"
+}
+
+run_upgrade_dap () {
+  local zip_to to dir cmd_file checkpoint target resume=0
+  cmd_file="$base_dir/dap-upgrade-cmd.txt"
+  zip_to=$(norm_version "$bundle_file")
+  dir="$UPGRADE_DIR/dap-${zip_to:-${bundle_file%.zip}}"
+  echo "  Checking the running platform. Nothing is changed or downloaded until these pass."
+  upgrade_check_cluster
+  # A checkpoint means an earlier run of Dell's installer didn't finish. It resumes from it without comparing versions (F4).
+  checkpoint=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get configmap checkpoint-data -o jsonpath='{.data.CHECKPOINT}' 2>/dev/null || true)
+  if [[ -n "$checkpoint" ]]; then
+    target=$(state_get DAP_UPGRADE_TARGET)
+    if [[ -n "$target" && "$target" == "${zip_to:-$target}" && -d "$dir" ]]; then
+      resume=1
+      upgrade_ok "an upgrade to $target was started and hasn't finished (last finished step: $checkpoint). It can be resumed."
+    else
+      upgrade_stop "an earlier run of Dell's installer left a checkpoint (last finished step: $checkpoint)${target:+, for version $target}." \
+        "Dell's installer would carry on from there, with that run's host names, whatever version you give it." \
+        "Finish that upgrade with its own command. If it was abandoned, clear it and run this again:" \
+        "kubectl -n $ORCHESTRATOR_NAMESPACE delete configmap checkpoint-data"
+      upgrade_end_checks
+    fi
+  fi
+  upgrade_read_cluster
+  if [[ $resume -eq 1 ]]; then
+    upgrade_end_checks
+    if [[ -f "$cmd_file" && -z "$DAP_CLIENT_SECRET" ]]; then
+      echo ""
+      echo "Run the command in $cmd_file again: Dell's installer continues after its last finished step."
+      echo "  Then run: sudo ./$SCRIPT_NAME upgrade dap verify"
+      exit 0
+    fi
+    if [[ -z "$DAP_CLIENT_ID" || -z "$DAP_CLIENT_SECRET" ]]; then
+      upgrade_stop "$cmd_file is gone, and DAP_CLIENT_ID and DAP_CLIENT_SECRET aren't set to write it again."
+      print_dap_client_help
+    fi
+    upgrade_end_checks
+    write_dap_upgrade_command "$dir" "$cmd_file" "$target"
+    return 0
+  fi
+
+  [[ -z "$zip_to" ]] || upgrade_check_version DAP "$UP_DAP_VERSION" "$zip_to" "$DAP_TESTED_UPGRADE" AP_BUNDLE_URL
+  if [[ "$UP_IP_MODE" == "true" && "${UPGRADE_UNTESTED_PATH,,}" != "true" ]]; then
+    upgrade_stop "this DAP is set up by IP address, which hasn't been tested with this command." "Set UPGRADE_UNTESTED_PATH=true to go on."
+  fi
+  upgrade_check_release "the orchestrator" "$UP_DAP_INFO"
+  upgrade_check_release "the portal" "$UP_PORTAL_INFO"
+  upgrade_check_health
+  if maintenance_mode_on; then
+    upgrade_stop "the orchestrator is in maintenance mode, so something is already working on it." \
+      "If not: kubectl -n $ORCHESTRATOR_NAMESPACE patch configmap nginx-gw-maintenance-config -p '{\"data\":{\"maintenanceMode\":\"false\"}}'"
+  fi
+  upgrade_check_dap_client
+  upgrade_check_dap_registry
+  command -v docker >/dev/null 2>&1 || upgrade_stop "docker isn't on this host; Dell's installer needs it."
+  [[ -d "$dir" ]] || upgrade_check_disk "$DAP_UPGRADE_REQUIRED_DISK_GB" DAP_UPGRADE_REQUIRED_DISK_GB
+  upgrade_check_memory
+  upgrade_check_address
+  upgrade_end_checks
+  upgrade_check_backup
+
+  echo "  Staging the bundle..."
+  upgrade_stage_bundle "$AP_BUNDLE_URL" "$bundle_file" "Dell Automation Platform" "$dir"
+  to=$(dell_bundle_version "$dir")
+  [[ -n "$to" ]] || { upgrade_stop "couldn't read a DAP version from the bundle in $dir. Is AP_BUNDLE_URL a DAP bundle?"; upgrade_end_checks; }
+  [[ "$to" == "$zip_to" ]] || upgrade_check_version DAP "$UP_DAP_VERSION" "$to" "$DAP_TESTED_UPGRADE" AP_BUNDLE_URL
+  upgrade_check_platform_versions "$dir"
+  upgrade_end_checks
+  state_set DAP_UPGRADE_FROM "$UP_DAP_VERSION"
+  state_set DAP_UPGRADE_TARGET "$to"
+  state_set DAP_UPGRADE_CMD_FILE "$cmd_file"
+  write_dap_upgrade_command "$dir" "$cmd_file" "$to"
+}
+
+upgrade_check_dap_client () {
+  # Check 10: the API client logs in, has a role that may upgrade, and the orchestrator accepts it. Then 15: what's running.
+  local out code rc=0
+  if [[ -z "$DAP_CLIENT_ID" || -z "$DAP_CLIENT_SECRET" ]]; then
+    upgrade_stop "DAP_CLIENT_ID and DAP_CLIENT_SECRET aren't set."
+    print_dap_client_help
+    return 0
+  fi
+  [[ -n "$UP_PORTAL_HOST" && -n "$UP_ORCH_HOST" ]] || return 0
+  if ! dap_api_login; then
+    upgrade_stop "the API client can't log in: $DAP_LOGIN_ERROR"
+    print_dap_client_help
+    return 0
+  fi
+  dap_client_role_ok || rc=$?
+  if [[ $rc -eq 1 ]]; then
+    upgrade_stop "the API client may not upgrade DAP. Its role: ${DAP_CLIENT_ROLES//|/, }."
+    print_dap_client_help
+    return 0
+  fi
+  out=$(dap_api_get "/api/v2/endpoints")
+  code=$(tail -n 1 <<< "$out")
+  if [[ "$code" != "200" ]]; then
+    upgrade_stop "the orchestrator refuses the API client (HTTP $code). Its role: ${DAP_CLIENT_ROLES//|/, }."
+    print_dap_client_help
+    return 0
+  fi
+  if [[ $rc -eq 2 ]]; then
+    upgrade_warn "the API client logs in, but whether its role may upgrade DAP isn't known: ${DAP_CLIENT_ROLES//|/, }."
+    print_dap_client_help
+  else
+    upgrade_ok "the API client logs in, role: ${DAP_CLIENT_ROLES//|/, }"
+  fi
+  local busy jobs
+  busy=$(dap_api_get "/api/v3.1/executions?status=started&_include=workflow_id,deployment_id" | head -n -1 | jq -r '[.items[]? | "\(.workflow_id) on \(.deployment_id)"] | .[0:5] | join(", ")' 2>/dev/null || true)
+  jobs=$(dap_api_get "/api/v2/jobs?start=0&limit=100&filter=(status%20eq%20%22STARTED%22)%20or%20(status%20eq%20%22IN_PROGRESS%22)" | head -n -1 | jq -r '.paging.total // 0' 2>/dev/null || true)
+  if [[ -n "$busy" || "${jobs:-0}" != "0" ]]; then
+    upgrade_warn "work is running in the orchestrator${busy:+: $busy}${jobs:+ ($jobs job(s))}." \
+      "Dell's installer closes the orchestrator to users, waits up to 20 minutes for it, then goes ahead anyway. Let it finish first."
+  fi
+}
+
+upgrade_check_dap_registry () {
+  # Check 11: in an upgrade Dell's installer reads the registry login from this secret, and stops without it
+  local sec
+  sec=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret eo-registry-secret -o json 2>/dev/null | jq -r '.data | [."repo.url", .username, .password] | map((. // "") | @base64d) | @tsv' 2>/dev/null || true)
+  if [[ -z "$sec" ]]; then
+    upgrade_stop "the secret eo-registry-secret isn't in $ORCHESTRATOR_NAMESPACE. Dell's installer reads the registry login from it."
+    return 0
+  fi
+  local url user pass
+  IFS=$'\t' read -r url user pass <<< "$sec"
+  # @tsv writes a backslash as \\
+  upgrade_check_registry_secret "DAP's own login (eo-registry-secret)" "$url" "${user//\\\\/\\}" "${pass//\\\\/\\}"
+}
+
+write_dap_upgrade_command () {
+  # write_dap_upgrade_command <bundle dir> <command file> <version>
+  local class_line=""
+  [[ -z "$UP_INGRESS_CLASS" ]] || class_line="
+  PORTAL_INGRESS_CLASS_NAME=$(sq "$UP_INGRESS_CLASS") \\"
+  echo ""
+  write_command_file "$2" << EOF
+### DAP UPGRADE: CHECKED AND STAGED ###
+
+Upgrade of Dell Automation Platform $UP_DAP_VERSION to $3.
+
+Before you run it:
+  - Run it inside tmux or screen: a lost SSH session would cut it off. On a three-node cluster it took 85 minutes:
+    57 for the upload and the images, 7 for the portal, 20 for the orchestrator.
+  - Users lose the portal, the orchestrator and the API during the last two. VMs on DDPC endpoints keep running.
+  - While it runs, the API client's secret shows in this host's process list, because Dell's installer only takes it as
+    an argument. Don't run it on a host where others can log in, or use a client made for this and delete it afterwards.
+
+Run this:
+----
+sudo $1/install-upgrade.sh \\
+  EO_HOST=$(sq "$UP_ORCH_HOST") \\
+  PORTAL_HOST=$(sq "$UP_PORTAL_HOST") \\
+  PORTAL_COOKIE_DOMAIN=$(sq "$UP_COOKIE_DOMAIN") \\$class_line
+  NAMESPACE=$(sq "$ORCHESTRATOR_NAMESPACE") \\
+  PORTAL_NAMESPACE=$(sq "$PORTAL_NAMESPACE") \\
+  IMAGE_LOADER_THREAD_COUNT=$(sq "$IMAGE_LOADER_THREAD_COUNT") \\
+  CLIENT_ID=$(sq "$DAP_CLIENT_ID") \\
+  CLIENT_SECRET=$(sq "$DAP_CLIENT_SECRET")
+----
+  - If it stops partway: fix the cause and run the same command again. It continues after its last finished step.
+  - When it's done: sudo ./$SCRIPT_NAME upgrade dap verify
+EOF
+}
+
+run_upgrade_ddpc () {
+  local zip_to to dir cmd_file repo
+  cmd_file="$base_dir/ddpc-upgrade-cmd.txt"
+  zip_to=$(norm_version "$ddpc_bundle_file")
+  dir="$UPGRADE_DIR/ddpc-${zip_to:-${ddpc_bundle_file%.zip}}"
+  echo "  Checking the running platform. Nothing is changed or downloaded until these pass."
+  upgrade_check_cluster
+  if [[ -z "$UP_DDPC_INFO" ]]; then
+    upgrade_stop "Dell Distributed Private Cloud isn't installed here. To add it, use 'install ddpc-bundle'."
+    upgrade_end_checks
+  fi
+  if [[ "${UP_DDPC_INFO%% *}" == "failed" && -n "$zip_to" && "$(state_get DDPC_UPGRADE_TARGET)" == "$zip_to" && -f "$cmd_file" ]]; then
+    echo ""
+    echo "The upgrade to $zip_to was started and failed. Fix the cause (Dell's logs: $dir/logs), then run the command in"
+    echo "  $cmd_file again. Then run: sudo ./$SCRIPT_NAME upgrade ddpc verify"
+    exit 0
+  fi
+  [[ -z "$zip_to" ]] || upgrade_check_version DDPC "$UP_DDPC_VERSION" "$zip_to" "$DDPC_TESTED_UPGRADE" DDPC_BUNDLE_URL
+  if [[ "$DDPC_REQUIRED_DAP_VERSION" != "any" && "$UP_DAP_VERSION" != "$DDPC_REQUIRED_DAP_VERSION" ]]; then
+    upgrade_stop "DAP is $UP_DAP_VERSION, and this DDPC bundle goes with $DDPC_REQUIRED_DAP_VERSION. Run 'upgrade dap' first." \
+      "For another pair, set DDPC_REQUIRED_DAP_VERSION to your DAP version, or to 'any'."
+  fi
+  upgrade_read_cluster
+  upgrade_check_release "the orchestrator" "$UP_DAP_INFO"
+  upgrade_check_release "the portal" "$UP_PORTAL_INFO"
+  upgrade_check_release "the DDPC add-on" "$UP_DDPC_INFO"
+  upgrade_check_health
+  if maintenance_mode_on; then
+    upgrade_warn "the orchestrator is in maintenance mode. After a DAP upgrade from 2.0.0.x that's expected until DDPC is upgraded."
+  fi
+  repo=$(helm_value dell-distributed-private-cloud "$ORCHESTRATOR_NAMESPACE" '.global.repository')
+  repo="${repo#*//}"; repo="${repo%/}"
+  upgrade_check_ddpc_registry "$repo"
+  [[ "$DDPC_SKIP_IMAGES_LOADER" == "true" ]] || command -v docker >/dev/null 2>&1 || upgrade_stop "docker isn't on this host; it pushes the DDPC images."
+  [[ -d "$dir" ]] || upgrade_check_disk "$DDPC_REQUIRED_DISK_GB" DDPC_REQUIRED_DISK_GB
+  upgrade_check_memory
+  upgrade_end_checks
+  upgrade_check_backup
+
+  echo "  Staging the bundle..."
+  upgrade_stage_bundle "$DDPC_BUNDLE_URL" "$ddpc_bundle_file" "Dell Distributed Private Cloud" "$dir"
+  to=$(dell_bundle_version "$dir")
+  [[ -n "$to" ]] || { upgrade_stop "couldn't read a DDPC version from the bundle in $dir. Is DDPC_BUNDLE_URL a DDPC bundle?"; upgrade_end_checks; }
+  [[ "$to" == "$zip_to" ]] || upgrade_check_version DDPC "$UP_DDPC_VERSION" "$to" "$DDPC_TESTED_UPGRADE" DDPC_BUNDLE_URL
+  upgrade_end_checks
+  state_set DDPC_UPGRADE_FROM "$UP_DDPC_VERSION"
+  state_set DDPC_UPGRADE_TARGET "$to"
+  state_set DDPC_UPGRADE_CMD_FILE "$cmd_file"
+  write_ddpc_upgrade_command "$dir" "$cmd_file" "$to" "$repo"
+}
+
+upgrade_check_ddpc_registry () {
+  # upgrade_check_ddpc_registry <repository DDPC's images are in now> - without -registry the new pods pull with DAP's
+  # docker-secret; with it, with distpvtcloud-docker-secret, which Dell's upgrade doesn't create (F8).
+  local repo="$1" name auth url user pass
+  if [[ -z "$repo" ]]; then
+    upgrade_stop "couldn't read which registry the DDPC add-on pulls from."
+    return 0
+  fi
+  if [[ $REGISTRY_MODE == "1" ]]; then
+    name=distpvtcloud-docker-secret
+    if [[ "${REGISTRY_INFO}/${REGISTRY_PROJECT_NAME}" != "$repo" ]]; then
+      upgrade_stop "-registry gives $REGISTRY_INFO/$REGISTRY_PROJECT_NAME, but the DDPC add-on's images are in $repo." \
+        "Moving them to another registry isn't part of an upgrade. Leave out -registry, or set REGISTRY_PROJECT_NAME."
+    fi
+    if [[ -z "$(resolve_reg_cert_path "$REG_FQDN")" ]]; then
+      upgrade_stop "the registry's certificate isn't in this host's trust store, and Dell's installer needs the file." "Leave out -registry."
+    fi
+    upgrade_check_registry_secret "the -registry login" "$repo" "$REG_USER" "$REG_PASS"
+  else
+    name=docker-secret
+  fi
+  auth=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret "$name" -o json 2>/dev/null | jq -r '.data[".dockerconfigjson"] | @base64d | fromjson | .auths | to_entries[0] | [.key, .value.username, .value.password] | map(. // "") | @tsv' 2>/dev/null || true)
+  if [[ -z "$auth" ]]; then
+    if [[ $REGISTRY_MODE == "1" ]]; then
+      upgrade_stop "with -registry, the new pods would pull their images with the secret $name, which isn't there." \
+        "Dell's installer doesn't create it in an upgrade, so they couldn't start. Leave out -registry: DAP's own login is used."
+    else
+      upgrade_stop "the secret $name isn't in $ORCHESTRATOR_NAMESPACE, so the new pods couldn't pull their images."
+    fi
+    return 0
+  fi
+  IFS=$'\t' read -r url user pass <<< "$auth"
+  url="${url#*//}"; url="${url%/}"
+  if [[ "$repo" != "$url" && "$repo" != "$url"/* ]]; then
+    upgrade_stop "the DDPC add-on's images are in $repo, but $name is for $url." \
+      "The new pods couldn't pull them. Pass -registry with the login for $repo."
+    return 0
+  fi
+  upgrade_check_registry_secret "the pull secret $name" "$repo" "${user//\\\\/\\}" "${pass//\\\\/\\}"
+}
+
+write_ddpc_upgrade_command () {
+  # write_ddpc_upgrade_command <bundle dir> <command file> <version> <repository>
+  local reg_lines="" env_prefix timeout="$DDPC_INSTALL_TIMEOUT"
+  # 600 s is the install's default. The upgrade's Helm step took 7 of those 10 minutes on a three-node cluster.
+  [[ -n "$user_set_ddpc_timeout" ]] || timeout=1800
+  env_prefix="env IMAGE_LOADER_MAX_RETRIES=$(sq "$DDPC_IMAGE_LOADER_MAX_RETRIES")"
+  [[ -z "$DDPC_LOG_LEVEL" ]] || env_prefix="$env_prefix LOG_LEVEL=$(sq "$DDPC_LOG_LEVEL")"
+  [[ $REGISTRY_MODE != "1" ]] || reg_lines="
+  IMAGE_REG_USERNAME=$(sq "$REG_USER") \\
+  IMAGE_REG_PASSWORD=$(sq "$REG_PASS") \\
+  REGISTRY_CERT_FILE_PATH=$(sq "$(resolve_reg_cert_path "$REG_FQDN")") \\"
+  echo ""
+  write_command_file "$2" << EOF
+### DDPC UPGRADE: CHECKED AND STAGED ###
+
+Upgrade of the Dell Distributed Private Cloud add-on $UP_DDPC_VERSION to $3, on DAP $UP_DAP_VERSION.
+
+Before you run it:
+  - Run it inside tmux or screen: a lost SSH session would cut it off. On a three-node cluster it took 9 minutes.
+  - DAP stays up. Some DDPC pages can fail for a few minutes while services restart.
+
+Run this:
+----
+sudo $env_prefix $1/install-upgrade.sh \\
+  DAPO_HOST=$(sq "$UP_ORCH_HOST") \\
+  NAMESPACE=$(sq "$ORCHESTRATOR_NAMESPACE") \\
+  IMAGE_REG_URL=$(sq "$4") \\$reg_lines
+  SKIP_IMAGES_LOADER=$(sq "$DDPC_SKIP_IMAGES_LOADER") \\
+  IMAGE_LOADER_PARALLEL_JOBS=$(sq "$DDPC_IMAGE_LOADER_PARALLEL_JOBS") \\
+  INSTALL_TYPE=$(sq "$DDPC_INSTALL_TYPE") \\
+  INSTALL_TIMEOUT=$(sq "$timeout")
+----
+  - If it fails: fix the cause and run the same command again.
+  - When it's done: sudo ./$SCRIPT_NAME upgrade ddpc verify
+EOF
+}
+
+# -- upgrade <dap|ddpc> verify: changes nothing -- #
+
+verify_wait () {
+  # verify_wait <what> <function> - runs <function> until it prints nothing, or UPGRADE_VERIFY_TIMEOUT (shared by all the
+  # checks) is over. What it prints is what's still wrong.
+  local what="$1" fn="$2" still said=""
+  while :; do
+    still=$("$fn") || still="${still:-the check failed}"
+    if [[ -z "$still" ]]; then
+      upgrade_ok "$what"
+      return 0
+    fi
+    if (( $(date +%s) >= VERIFY_DEADLINE )); then
+      upgrade_stop "$what: not yet, after waiting." "$still"
+      return 0
+    fi
+    [[ "$still" == "$said" ]] || echo "  ...   $what: waiting. $still"
+    said="$still"
+    sleep "$VERIFY_INTERVAL"
+  done
+}
+
+vw_pods () {
+  local bad
+  bad=$(unhealthy_pods --ready kube-system "$PORTAL_NAMESPACE" "$ORCHESTRATOR_NAMESPACE") || { echo "can't read the pods"; return 0; }
+  [[ -z "$bad" ]] || echo "$(wc -l <<< "$bad") pod(s): $(head -n 4 <<< "$bad" | paste -sd ',' | sed 's/,/, /g')"
+}
+
+vw_volumes () { unhealthy_volumes; }
+vw_database () { portal_db_primary_ok || echo "postgresql-postgresql-0 is a standby; see the README"; }
+vw_maintenance () { ! maintenance_mode_on || echo "maintenance mode is on"; }
+
+vw_proxies () {
+  # Pods are ready minutes before DAP works: each service's login proxy logs "authorization not ready" until it can sign
+  # people in. Wants three quiet rounds in a row.
+  local round pod pods n busy=""
+  for round in 1 2 3; do
+    pods=$(kubectl get pods -n "$ORCHESTRATOR_NAMESPACE" -o json 2>/dev/null | jq -r '.items[]? | select(.status.phase == "Running") | select([.spec.containers[].name] | index("hzp-iam-proxy")) | .metadata.name' 2>/dev/null) || { echo "can't read the pods"; return 0; }
+    for pod in $pods; do
+      n=$(kubectl logs -n "$ORCHESTRATOR_NAMESPACE" "$pod" -c hzp-iam-proxy --since=40s 2>/dev/null | grep -c 'authorization not ready' || true)
+      [[ "${n:-0}" -eq 0 ]] || busy="$busy $pod"
+    done
+    if [[ -n "$busy" ]]; then
+      echo "$(wc -w <<< "$busy") service(s) can't sign people in yet"
+      return 0
+    fi
+    [[ $round -eq 3 ]] || sleep "$VERIFY_INTERVAL"
+  done
+}
+
+vw_api () {
+  local code
+  dap_api_login || { echo "the API client can't log in: $DAP_LOGIN_ERROR"; return 0; }
+  code=$(dap_api_get "/api/v2/endpoints" | tail -n 1)
+  [[ "$code" == "200" ]] || echo "the orchestrator's API answers HTTP $code"
+}
+
+vw_endpoint_os () {
+  # The add-on's endpoint OS is uploaded by a job of its own, after Dell's installer has reported success
+  local out code
+  dap_api_login || { echo "the API client can't log in: $DAP_LOGIN_ERROR"; return 0; }
+  out=$(dap_api_get "/api/v1/edge/endpoints/update-bundles?compatible_edge_os_version=$VERIFY_OS_FROM")
+  code=$(tail -n 1 <<< "$out")
+  [[ "$code" == "200" ]] || { echo "the update list answers HTTP $code"; return 0; }
+  head -n -1 <<< "$out" | jq -e --arg v "$UP_DDPC_VERSION" 'any(.data[]?; .version == $v)' >/dev/null 2>&1 || echo "endpoint OS $UP_DDPC_VERSION isn't offered to $VERIFY_OS_FROM yet"
+}
+
+verify_version () {
+  # verify_version <label> "<status> <version>" <target>
+  local have
+  have=$(norm_version "${2#* }")
+  if [[ "${2%% *}" != "deployed" ]]; then
+    upgrade_stop "$1's Helm release is '${2%% *}', not 'deployed'."
+  elif [[ -n "$3" && "$have" != "$3" ]]; then
+    upgrade_stop "$1 is $have, not $3. The upgrade hasn't been run, or didn't get this far."
+  else
+    upgrade_ok "$1 is $have"
+  fi
+}
+
+verify_end () {
+  # verify_end <command file> - the result, then the offer to delete the command file
+  if [[ $UPGRADE_STOPS -ne 0 ]]; then
+    echo ""
+    echo "Error: $UPGRADE_STOPS check(s) failed (STOP above)."
+    exit 1
+  fi
+  echo ""
+  if [[ -f "$1" ]]; then
+    local reply=""
+    if [[ -t 0 ]]; then
+      printf "  %s holds the upgrade command and its secrets. Delete it? [y/N] " "$1"
+      read -r reply || reply=""
+    fi
+    if [[ "${reply,,}" == y || "${reply,,}" == yes ]]; then
+      rm -f "$1"
+      echo "  Deleted."
+    else
+      echo "  $1 is still there. Delete it when you're done: sudo rm $1"
+    fi
+  fi
+}
+
+verify_common () {
+  verify_wait "every pod is healthy" vw_pods
+  verify_wait "no degraded or faulted Longhorn volume" vw_volumes
+  verify_wait "the portal's database has the right primary" vw_database
+}
+
+upgrade_end_verify_early () {
+  # No point in waiting for pods when the release itself is wrong
+  [[ $UPGRADE_STOPS -eq 0 ]] || verify_end /nonexistent
+}
+
+verify_api_or_skip () {
+  if [[ -n "$DAP_CLIENT_ID" && -n "$DAP_CLIENT_SECRET" ]]; then
+    verify_wait "the API client logs in and the orchestrator answers" vw_api
+  else
+    upgrade_warn "not checked: the orchestrator's API. Set DAP_CLIENT_ID and DAP_CLIENT_SECRET to check it too."
+  fi
+}
+
+run_verify_dap () {
+  local target from
+  upgrade_check_cluster
+  upgrade_read_cluster
+  target=$(state_get DAP_UPGRADE_TARGET); from=$(state_get DAP_UPGRADE_FROM)
+  verify_version "the orchestrator" "$UP_DAP_INFO" "$target"
+  verify_version "the portal" "$UP_PORTAL_INFO" "$target"
+  upgrade_end_verify_early
+  verify_common
+  # Dell leaves maintenance mode on after an upgrade from 2.0.0.x with DDPC endpoints, until DDPC is upgraded too
+  if maintenance_mode_on && [[ "$from" == 2.0.0.* && -n "$UP_DDPC_INFO" ]]; then
+    upgrade_warn "the orchestrator is still in maintenance mode. Coming from DAP $from that's how Dell leaves it until DDPC is upgraded too." \
+      "Run next: sudo ./$SCRIPT_NAME upgrade ddpc"
+  else
+    verify_wait "maintenance mode is off" vw_maintenance
+    verify_wait "every service can sign people in" vw_proxies
+    verify_api_or_skip
+  fi
+  verify_end "$base_dir/dap-upgrade-cmd.txt"
+  echo "DAP $UP_DAP_VERSION is up. Last check, by hand: sign in to https://$UP_PORTAL_HOST/ and https://$UP_ORCH_HOST/."
+  if [[ -n "$UP_DDPC_INFO" ]]; then
+    echo "  DDPC endpoints can show as disconnected for a while after a DAP upgrade although they work. On the cluster where that"
+    echo "  was seen, restarting the DAP nodes cleared it."
+    echo "  The DDPC add-on is $UP_DDPC_VERSION. Next: sudo ./$SCRIPT_NAME upgrade ddpc"
+  fi
+}
+
+run_verify_ddpc () {
+  local target old="" out
+  upgrade_check_cluster
+  upgrade_read_cluster
+  target=$(state_get DDPC_UPGRADE_TARGET)
+  verify_version "the DDPC add-on" "${UP_DDPC_INFO:-missing 0}" "$target"
+  upgrade_end_verify_early
+  verify_common
+  verify_wait "maintenance mode is off" vw_maintenance
+  verify_wait "every service can sign people in" vw_proxies
+  verify_api_or_skip
+  if [[ -n "$DAP_CLIENT_ID" && -n "$DAP_CLIENT_SECRET" && $UPGRADE_STOPS -eq 0 ]]; then
+    dap_api_login || true
+    out=$(dap_api_get "/api/v2/endpoints?search=%20asset_type%3Ar%22(%5Eedge%24)%22&limit=500" | head -n -1)
+    # an endpoint's version, where it has one in Dell's form
+    old=$(jq -r --arg v "$UP_DDPC_VERSION" '[.results[]? | select((.version // "") | test("^[0-9]+([.][0-9]+){3}$")) | select(.version != $v)] | .[] | "\(.version)\t\(.name // .service_tag)"' <<< "$out" 2>/dev/null | sort -V || true)
+    VERIFY_OS_FROM=$(head -n 1 <<< "$old" | cut -f1)
+    [[ -n "$VERIFY_OS_FROM" ]] || VERIFY_OS_FROM=$(state_get DDPC_UPGRADE_FROM)
+    [[ -z "$VERIFY_OS_FROM" ]] || verify_wait "endpoint OS $UP_DDPC_VERSION is offered for upgrades" vw_endpoint_os
+  fi
+  verify_end "$base_dir/ddpc-upgrade-cmd.txt"
+  echo "The DDPC add-on is $UP_DDPC_VERSION. Last check, by hand: sign in to https://$UP_ORCH_HOST/ and open the endpoints page."
+  if [[ -n "$old" ]]; then
+    echo "  Still on an older version (upgrade them from the orchestrator's UI; ap-tools doesn't):"
+    awk -F'\t' '{print "    "$2": "$1}' <<< "$old"
+  fi
+}
+
+run_upgrade_platform () {
+  # 'upgrade dap [verify]' and 'upgrade ddpc [verify]'
+  ddpc_kube_env
+  ensure_bundle_prereqs
+  UPGRADE_STOPS=0; UPGRADE_WARNINGS=0
+  VERIFY_DEADLINE=$(( $(date +%s) + UPGRADE_VERIFY_TIMEOUT ))
+  if [[ "$UPGRADE_VERSION" == "verify" ]]; then
+    "run_verify_$UPGRADE_TYPE"
+  else
+    "run_upgrade_$UPGRADE_TYPE"
+  fi
 }
 
 run_install_swfs () {
@@ -1428,11 +2366,11 @@ resolve_reg_cert_path () {
 }
 
 extract_dell_bundle () {
-  # $1 = zip, $2 = extraction dir, $3 = label. Idempotent: an extracted tree (marker =
-  # install-upgrade.sh) is left alone. Dell ships a signed OUTER zip wrapping the real
-  # bundle zip (plus .signed.bin + dell_public.key), so a second unzip pass is needed.
+  # $1 = zip, $2 = extraction dir, $3 = label. Idempotent: a tree extracted from this zip is left alone; one from
+  # another zip is replaced (F1, spec 33: it used to be kept, and the old version's command came out). Dell ships a
+  # signed OUTER zip wrapping the real bundle zip (plus .signed.bin + dell_public.key), so a second unzip pass is needed.
   local zip="$1" dir="$2" label="$3"
-  if [[ -f "$dir/install-upgrade.sh" ]]; then
+  if dell_bundle_current "$dir" "$(basename "$zip")"; then
     echo "  $label bundle already extracted."
     chmod +x "$dir/install-upgrade.sh"
     return 0
@@ -1440,6 +2378,10 @@ extract_dell_bundle () {
   if [[ ! -f "$zip" ]]; then
     echo "Error: $zip not found - nothing to extract."
     exit 1
+  fi
+  if [[ -f "$dir/install-upgrade.sh" ]]; then
+    echo "  $dir holds another bundle ($(dell_bundle_version "$dir")). Replacing it with $(basename "$zip")."
+    rm -rf "${dir:?}"
   fi
   echo "  Extracting $label bundle, this may take several minutes..."
   mkdir -p "$dir"
@@ -1459,10 +2401,11 @@ extract_dell_bundle () {
     exit 1
   fi
   chmod +x "$dir/install-upgrade.sh"
+  basename "$zip" > "$dir/$BUNDLE_MARKER"
 }
 
 extract_ap_bundle () {
-  if [[ ! -f "$WORKING_DIR/bundle/install-upgrade.sh" ]]; then
+  if ! dell_bundle_current "$WORKING_DIR/bundle" "$bundle_file"; then
     echo "  Checking for Automation Platform Bundle and downloading if needed. This may take several minutes..."
     run_debug download_ap_bundle
   fi
@@ -1666,10 +2609,12 @@ ddpc_preflight_checks () {
   fi
   # 3. No unhealthy pods in the platform namespaces
   # A pod stuck in Terminating (typical after a node restart) is reported but does not block: its
-  # replacement is what matters, and that shows up as a non-Running pod if it is unhealthy.
+  # replacement is what matters, and that shows up as a non-Running pod if it is unhealthy. Nor does a failed pod of a
+  # Job that has since completed (F3, spec 33).
   local bad_pods term_pods pods_ok=1
   for ns in kube-system "$PORTAL_NAMESPACE" "$ORCHESTRATOR_NAMESPACE"; do
-    bad_pods=$(kubectl get pods -n "$ns" --no-headers 2>/dev/null | awk '$3 !~ /^(Running|Completed|Terminating)$/ {print $1" ("$3")"}' | xargs)
+    bad_pods=$(unhealthy_pods "$ns") || bad_pods="can't read the pods"
+    bad_pods=$(sed "s|^$ns/||" <<< "$bad_pods" | paste -sd ' ')
     term_pods=$(kubectl get pods -n "$ns" --no-headers 2>/dev/null | awk '$3 == "Terminating" {print $1}' | xargs)
     if [[ -n "$bad_pods" ]]; then
       echo "Error: unhealthy pod(s) in $ns: $bad_pods"
@@ -1748,7 +2693,7 @@ ddpc_bundle_prep () {
     echo "  Pass -registry so ap-tools installs docker and trusts the registry CA, or set DDPC_SKIP_IMAGES_LOADER=true if the images are already in $DDPC_REG_URL."
     exit 1
   fi
-  if [[ ! -f "$DDPC_BUNDLE_DIR/install-upgrade.sh" ]]; then
+  if ! dell_bundle_current "$DDPC_BUNDLE_DIR" "$ddpc_bundle_file"; then
     echo "  Checking for the DDPC bundle and downloading if needed. This may take several minutes..."
     run_debug download_ddpc_bundle
   fi
@@ -2450,7 +3395,8 @@ run_uninstall_ap_bundle () {
     echo "  Removing docker registry cert dir: $certsd_dir"
     rm -rf "$certsd_dir"
   fi
-  rm -rf "$WORKING_DIR/bundle"
+  rm -rf "$WORKING_DIR/bundle" "${UPGRADE_DIR:?}"/dap-*
+  rm -f "$base_dir/dap-upgrade-cmd.txt"
   local cmd_file
   cmd_file=$(state_get AP_CMD_FILE)
   [[ -z "$cmd_file" ]] && cmd_file="$base_dir/ap-install-upgrade-cmd.txt"
@@ -2459,6 +3405,9 @@ run_uninstall_ap_bundle () {
   state_unset AP_REG_FQDN
   state_unset AP_REG_CERTSD_DIR
   state_unset AP_CMD_FILE
+  state_unset DAP_UPGRADE_FROM
+  state_unset DAP_UPGRADE_TARGET
+  state_unset DAP_UPGRADE_CMD_FILE
   echo "  ap-bundle staging removed. The bundle zip and cached sub-installers are kept -"
   echo "  re-run with --purge-cache to remove the whole $WORKING_DIR tree (~20GB)."
 }
@@ -2471,8 +3420,8 @@ run_uninstall_ddpc_bundle () {
   [[ -z "$dir" ]] && dir="$DDPC_BUNDLE_DIR"
   cmd_file=$(state_get DDPC_CMD_FILE)
   [[ -z "$cmd_file" ]] && cmd_file="$base_dir/ddpc-install-upgrade-cmd.txt"
-  rm -rf "${dir:?}"
-  rm -f "$cmd_file"
+  rm -rf "${dir:?}" "${UPGRADE_DIR:?}"/ddpc-*
+  rm -f "$cmd_file" "$base_dir/ddpc-upgrade-cmd.txt"
   # Registry trust is removed only when 'install ddpc-bundle -registry' pointed at a registry
   # other than the one DAP itself uses (the ap-bundle keys stay authoritative for that one).
   local ddpc_fqdn ddpc_ca ddpc_certsd ap_fqdn
@@ -2498,6 +3447,9 @@ run_uninstall_ddpc_bundle () {
   state_unset DDPC_BUNDLE_DIR
   state_unset DDPC_BUNDLE_FILE
   state_unset DDPC_CMD_FILE
+  state_unset DDPC_UPGRADE_FROM
+  state_unset DDPC_UPGRADE_TARGET
+  state_unset DDPC_UPGRADE_CMD_FILE
   state_unset DDPC_REG_FQDN
   state_unset DDPC_REG_CA_PATH
   state_unset DDPC_REG_CERTSD_DIR
@@ -3733,9 +4685,18 @@ while [[ "$#" -gt 0 ]]; do
             ;;
         upgrade)
             UPGRADE_MODE=1
-            UPGRADE_TYPE_ARG="${2:-}"
-            if [[ -z "$UPGRADE_TYPE_ARG" || "$UPGRADE_TYPE_ARG" != "rke2" ]]; then
-                echo "Error: 'upgrade' command only supports 'rke2'. Format: upgrade rke2 [server|agent|both] [stable|<version>]"
+            UPGRADE_TARGET="${2:-}"
+            if [[ "$UPGRADE_TARGET" == "dap" || "$UPGRADE_TARGET" == "ddpc" ]]; then
+                shift
+                shift
+                if [[ "${1:-}" == "verify" ]]; then
+                    UPGRADE_VERSION="verify"
+                    shift
+                fi
+                continue
+            fi
+            if [[ "$UPGRADE_TARGET" != "rke2" ]]; then
+                echo "Error: 'upgrade' needs a target: dap, ddpc or rke2. Format: upgrade dap|ddpc [verify], or upgrade rke2 [server|agent|both] [stable|<version>]"
                 echo "Type './$SCRIPT_NAME -h' for help."
                 exit 1
             fi
@@ -3955,6 +4916,10 @@ if [[ "$UPGRADE_MODE" == "1" ]]; then
         echo "Type './$SCRIPT_NAME -h' for help."
         exit 1
     fi
+    if [[ $REGISTRY_MODE == "1" && ( "$UPGRADE_TARGET" == "dap" || "$UPGRADE_VERSION" == "verify" ) ]]; then
+        echo "Error: 'upgrade $UPGRADE_TARGET${UPGRADE_VERSION:+ $UPGRADE_VERSION}' doesn't take '-registry': Dell's installer uses the login stored in the cluster."
+        exit 1
+    fi
 fi
 
 # R4 (spec 30, Q21): local-path storage on a single node only
@@ -4094,7 +5059,11 @@ if [[ $UPGRADE_MODE == "1" ]]; then
       dns_pre_flight_checks $REG_FQDN
     fi
   fi
-  run_upgrade_rke2
+  if [[ $UPGRADE_TARGET == "rke2" ]]; then
+    run_upgrade_rke2
+  else
+    run_upgrade_platform
+  fi
 fi
 runtime_outputs
 echo "### Automation Tools Finished on $(date) ###"

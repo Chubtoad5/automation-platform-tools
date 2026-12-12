@@ -85,8 +85,9 @@ api() { # api <roles json> [endpoints status]: a curl that answers as the portal
 case "$*" in *"-K -"*) in=$(cat); printf "%s\n" "$in" >> "$FX/curl-stdin" ;; esac
 [ ! -e "$FX/bad-cert" ] || exit 60
 case "$*" in
-  */api/v1/oidc/token*) if [ -s "$FX/token" ]; then printf "{\"access_token\": \"%s\"}" "$(cat "$FX/token")"; else echo "{\"error\": \"invalid_client\", \"error_description\": \"Invalid client credentials\"}"; fi ;;
-  */api/v2/endpoints*) printf "%s\n%s\n" "$(cat "$FX/endpoints" 2>/dev/null || echo "{}")" "$(cat "$FX/ep")" ;;
+  */api/v1/oidc/token*) if [ -s "$FX/token" ]; then printf "{\"access_token\": \"%s\"}" "$(cat "$FX/token")"; else echo "{\"http_status_code\": 401, \"messages\": [{\"severity\": \"ERROR\", \"message\": \"failed to validate client credentials\"}]}"; fi ;;
+  */api/v2/upgrade/bundles*) printf "{\"items\": []}\n%s\n" "$(cat "$FX/ep")" ;;
+  */api/v2/endpoints*) printf "%s\n%s\n" "$(cat "$FX/endpoints" 2>/dev/null || echo "{}")" 200 ;;
   */update-bundles*) printf "%s\n200\n" "$(cat "$FX/offered" 2>/dev/null || echo "{\"data\": []}")" ;;
   */executions*) printf "%s\n200\n" "$(cat "$FX/executions" 2>/dev/null || echo "{\"items\": []}")" ;;
   */jobs*) printf "{\"paging\": {\"total\": 0}}\n200\n" ;;
@@ -228,7 +229,7 @@ client() { DAP_CLIENT_ID=client-1; DAP_CLIENT_SECRET='s3"cr\et'\''x'; UP_PORTAL_
 @test "a failed login says the same, with the portal's own reason" {
   client; api '[]'; : > "$FX/token"
   upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]
-  grep -q 'Invalid client credentials' "$FX/out"; grep -q 'ORCHESTRATOR admin role' "$FX/out"
+  grep -q 'failed to validate client credentials' "$FX/out"; grep -q 'ORCHESTRATOR admin role' "$FX/out"
 }
 @test "a client the orchestrator refuses is stopped, whatever its role is called" {
   client; api '["Our own role"]' 403

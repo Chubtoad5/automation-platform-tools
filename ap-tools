@@ -918,7 +918,7 @@ dap_api_login () {
   body=$(curl_secret "$cfg" --data-urlencode "grant_type=client_credentials" --data-urlencode "org_id=$org" "https://$UP_PORTAL_HOST/api/v1/oidc/token")
   DAP_TOKEN=$(jq -r '.access_token? // empty' <<< "$body" 2>/dev/null || true)
   if [[ -z "$DAP_TOKEN" ]]; then
-    DAP_LOGIN_ERROR=$(jq -r '[.error?, .error_description?, .message?] | map(select(. != null and . != "")) | unique | join(": ")' <<< "$body" 2>/dev/null || true)
+    DAP_LOGIN_ERROR=$(jq -r '[.messages[]?.message?, .error?, .error_description?, .message?] | map(select(. != null and . != "")) | unique | join(": ")' <<< "$body" 2>/dev/null || true)
     if [[ -z "$DAP_LOGIN_ERROR" ]]; then
       DAP_LOGIN_ERROR="no usable answer from https://$UP_PORTAL_HOST/api/v1/oidc/token"
       ! tls_refused "$UP_PORTAL_HOST" || DAP_LOGIN_ERROR="the certificate of $UP_PORTAL_HOST can't be verified (wrong name, expired, or not signed by DAP's own CA or one this host trusts), so nothing was sent to it"
@@ -1327,10 +1327,11 @@ upgrade_check_dap_client () {
     print_dap_client_help
     return 0
   fi
-  out=$(dap_api_get "/api/v2/endpoints")
+  # The first call Dell's installer makes to the upgrade API; it only lists bundles. Other calls answer to more roles.
+  out=$(dap_api_get "/api/v2/upgrade/bundles?limit=50&start=0&is_ece=false")
   code=$(tail -n 1 <<< "$out")
   if [[ "$code" != "200" ]]; then
-    upgrade_stop "the orchestrator refuses the API client (HTTP $code). Its role: $DAP_ROLE_TEXT."
+    upgrade_stop "the orchestrator's upgrade API refuses the API client (HTTP $code). Its role: $DAP_ROLE_TEXT."
     print_dap_client_help
     return 0
   fi

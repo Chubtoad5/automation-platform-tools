@@ -70,6 +70,8 @@ the job.
 - Do NOT modify the `ap-tools` script.
 
 ## Advice and Pointers
+- To upgrade a running DAP: `upgrade dap`, run `dap-upgrade-cmd.txt`, `upgrade dap verify`; then the same with `ddpc`. It
+  needs a backup and an API client with an **orchestrator** admin role, not only a portal one (README, "Upgrading DAP and DDPC").
 - `install ap-bundle` stages the bundle and writes `ap-install-upgrade-cmd.txt`; it does not deploy DAP
   on its own — you must run the `install-upgrade.sh` command from that file.
 - Single-node 36 GB (not 34), multi-node 20 GB/node (not 16) — RKE2 reserves ~2 GB and the bundle

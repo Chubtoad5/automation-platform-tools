@@ -314,6 +314,7 @@ DAP_TESTED_UPGRADE="2.1.1.0>2.1.1.3"         # the upgrades this release was tes
 DDPC_TESTED_UPGRADE="4.3.0.0>4.4.0.0"
 VERIFY_INTERVAL=15
 VERIFY_OS_FROM=""
+UP_CA_FILE=/dev/null                         # the CAs 'upgrade dap|ddpc' checks servers against; see upgrade_ca_file
 DNS_SERVER_DIR="$WORKING_DIR/ap-utilities/dns"   # technitium_dns_installer.sh, its save archive and the generated zone template
 UPGRADE_MODE=0
 VERSION_MODE=0
@@ -868,9 +869,38 @@ helm_value () {
 
 curl_secret () {
   # curl_secret <curl config lines> <curl args...> - what's secret goes to curl on stdin, so it never shows in the process
-  # list. Dell's own installer uses -k for the same addresses: they usually have DAP's own CA.
+  # list. The server's certificate is checked against UP_CA_FILE first, so a secret never goes to the wrong server.
   local cfg="$1"; shift
-  printf '%s\n' "$cfg" | curl -sk --connect-timeout 10 --max-time 60 -K - "$@" 2>/dev/null || true
+  printf '%s\n' "$cfg" | curl -s --cacert "$UP_CA_FILE" --connect-timeout 10 --max-time 60 -K - "$@" 2>/dev/null || true
+}
+
+upgrade_ca_file () {
+  # Writes UP_CA_FILE: the CAs of the portal, the orchestrator and the registry as the cluster has them, then the ones this
+  # host trusts, which cover a reverse proxy with a public certificate. These are certificates only, no keys.
+  local sys
+  mkdir -p "$UPGRADE_DIR"
+  UP_CA_FILE="$UPGRADE_DIR/ca.pem"
+  {
+    kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret dapp-root-ca -o jsonpath='{.data.tlscacert}' 2>/dev/null | base64 -d 2>/dev/null || true
+    echo
+    kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret tls-credential -o jsonpath='{.data.cacert}' 2>/dev/null | base64 -d 2>/dev/null || true
+    echo
+    kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret eo-registry-secret -o jsonpath='{.data.registry\.crt}' 2>/dev/null | base64 -d 2>/dev/null || true
+    echo
+    for sys in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem; do
+      if [[ -f "$sys" ]]; then
+        cat "$sys"
+        break
+      fi
+    done
+  } > "$UP_CA_FILE"
+}
+
+tls_refused () {
+  # tls_refused <host[:port]> - true when its certificate isn't signed by anything in UP_CA_FILE. Sends nothing secret.
+  local rc=0
+  curl -s -o /dev/null --cacert "$UP_CA_FILE" --connect-timeout 10 --max-time 20 "https://$1/" 2>/dev/null || rc=$?
+  [[ $rc -eq 60 ]]
 }
 
 curl_quote () {
@@ -889,7 +919,10 @@ dap_api_login () {
   DAP_TOKEN=$(jq -r '.access_token? // empty' <<< "$body" 2>/dev/null || true)
   if [[ -z "$DAP_TOKEN" ]]; then
     DAP_LOGIN_ERROR=$(jq -r '[.error?, .error_description?, .message?] | map(select(. != null and . != "")) | unique | join(": ")' <<< "$body" 2>/dev/null || true)
-    [[ -n "$DAP_LOGIN_ERROR" ]] || DAP_LOGIN_ERROR="no usable answer from https://$UP_PORTAL_HOST/api/v1/oidc/token"
+    if [[ -z "$DAP_LOGIN_ERROR" ]]; then
+      DAP_LOGIN_ERROR="no usable answer from https://$UP_PORTAL_HOST/api/v1/oidc/token"
+      ! tls_refused "$UP_PORTAL_HOST" || DAP_LOGIN_ERROR="the certificate of $UP_PORTAL_HOST can't be verified (wrong name, expired, or not signed by DAP's own CA or one this host trusts), so nothing was sent to it"
+    fi
     return 1
   fi
   # The token names the client's roles
@@ -984,6 +1017,7 @@ upgrade_check_cluster () {
       "For a new install use 'install ap-bundle'. If yours has other namespaces, set ORCHESTRATOR_NAMESPACE and PORTAL_NAMESPACE."
     upgrade_end_checks
   fi
+  upgrade_ca_file
 }
 
 upgrade_check_release () {
@@ -1038,7 +1072,7 @@ upgrade_check_health () {
     upgrade_ok "the portal's database has the right primary"
   else
     upgrade_stop "the portal's database primary isn't postgresql-postgresql-0, so nobody can sign in." \
-      "See 'The portal's database has the wrong primary' in the README."
+      "See 'Node hard-down: stuck pods and portal login' in the README for the fix."
   fi
 }
 
@@ -1076,7 +1110,11 @@ upgrade_check_registry_secret () {
   case "$code" in
     200) upgrade_ok "$1 works with the registry $host" ;;
     401|403) upgrade_stop "the registry $host refuses $1 (HTTP $code)." "New pods couldn't pull their images. Renew the password in that secret first." ;;
-    *) upgrade_stop "the registry https://$host/v2/ doesn't answer (HTTP $code)." ;;
+    *) if tls_refused "$host"; then
+         upgrade_stop "the certificate of the registry $host isn't signed by a CA that DAP or this host trusts."
+       else
+         upgrade_stop "the registry https://$host/v2/ doesn't answer (HTTP $code)."
+       fi ;;
   esac
 }
 
@@ -1232,7 +1270,8 @@ run_upgrade_dap () {
     return 0
   fi
 
-  [[ -z "$zip_to" ]] || upgrade_check_version DAP "$UP_DAP_VERSION" "$zip_to" "$DAP_TESTED_UPGRADE" AP_BUNDLE_URL
+  # A failed release already carries the new version, so only a deployed one can be "already installed"
+  [[ -z "$zip_to" || "${UP_DAP_INFO%% *}" != "deployed" ]] || upgrade_check_version DAP "$UP_DAP_VERSION" "$zip_to" "$DAP_TESTED_UPGRADE" AP_BUNDLE_URL
   if [[ "$UP_IP_MODE" == "true" && "${UPGRADE_UNTESTED_PATH,,}" != "true" ]]; then
     upgrade_stop "this DAP is set up by IP address, which hasn't been tested with this command." "Set UPGRADE_UNTESTED_PATH=true to go on."
   fi
@@ -1357,7 +1396,7 @@ EOF
 }
 
 run_upgrade_ddpc () {
-  local zip_to to dir cmd_file repo
+  local zip_to to dir cmd_file repo checkpoint headroom
   cmd_file="$base_dir/ddpc-upgrade-cmd.txt"
   zip_to=$(norm_version "$ddpc_bundle_file")
   dir="$UPGRADE_DIR/ddpc-${zip_to:-${ddpc_bundle_file%.zip}}"
@@ -1367,13 +1406,21 @@ run_upgrade_ddpc () {
     upgrade_stop "Dell Distributed Private Cloud isn't installed here. To add it, use 'install ddpc-bundle'."
     upgrade_end_checks
   fi
-  if [[ "${UP_DDPC_INFO%% *}" == "failed" && -n "$zip_to" && "$(state_get DDPC_UPGRADE_TARGET)" == "$zip_to" && -f "$cmd_file" ]]; then
-    echo ""
-    echo "The upgrade to $zip_to was started and failed. Fix the cause (Dell's logs: $dir/logs), then run the command in"
-    echo "  $cmd_file again. Then run: sudo ./$SCRIPT_NAME upgrade ddpc verify"
-    exit 0
+  checkpoint=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get configmap distpvtcloud-checkpoint-data -o jsonpath='{.data.CHECKPOINT}' 2>/dev/null || true)
+  if [[ "${UP_DDPC_INFO%% *}" == "failed" || -n "$checkpoint" ]]; then
+    if [[ -n "$zip_to" && "$(state_get DDPC_UPGRADE_TARGET)" == "$zip_to" && -f "$cmd_file" ]]; then
+      echo ""
+      echo "The upgrade to $zip_to was started and hasn't finished. Fix the cause (Dell's logs: $dir/logs), then run the"
+      echo "  command in $cmd_file again. Then run: sudo ./$SCRIPT_NAME upgrade ddpc verify"
+      exit 0
+    fi
+    [[ -z "$checkpoint" ]] || upgrade_stop "an earlier run of Dell's DDPC installer left a checkpoint (last finished step: $checkpoint)." \
+      "It would carry on from there, with that run's settings. Finish that run with its own command. If it was abandoned:" \
+      "kubectl -n $ORCHESTRATOR_NAMESPACE delete configmap distpvtcloud-checkpoint-data"
   fi
-  [[ -z "$zip_to" ]] || upgrade_check_version DDPC "$UP_DDPC_VERSION" "$zip_to" "$DDPC_TESTED_UPGRADE" DDPC_BUNDLE_URL
+  checkpoint=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get configmap checkpoint-data -o jsonpath='{.data.CHECKPOINT}' 2>/dev/null || true)
+  [[ -z "$checkpoint" ]] || upgrade_stop "a DAP install or upgrade hasn't finished (last finished step: $checkpoint). Finish that first."
+  [[ -z "$zip_to" || "${UP_DDPC_INFO%% *}" != "deployed" ]] || upgrade_check_version DDPC "$UP_DDPC_VERSION" "$zip_to" "$DDPC_TESTED_UPGRADE" DDPC_BUNDLE_URL
   if [[ "$DDPC_REQUIRED_DAP_VERSION" != "any" && "$UP_DAP_VERSION" != "$DDPC_REQUIRED_DAP_VERSION" ]]; then
     upgrade_stop "DAP is $UP_DAP_VERSION, and this DDPC bundle goes with $DDPC_REQUIRED_DAP_VERSION. Run 'upgrade dap' first." \
       "For another pair, set DDPC_REQUIRED_DAP_VERSION to your DAP version, or to 'any'."
@@ -1391,6 +1438,9 @@ run_upgrade_ddpc () {
   upgrade_check_ddpc_registry "$repo"
   [[ "$DDPC_SKIP_IMAGES_LOADER" == "true" ]] || command -v docker >/dev/null 2>&1 || upgrade_stop "docker isn't on this host; it pushes the DDPC images."
   [[ -d "$dir" ]] || upgrade_check_disk "$DDPC_REQUIRED_DISK_GB" DDPC_REQUIRED_DISK_GB
+  # The install's headroom gate, as a warning: the services it makes room for are already running
+  headroom=$(ddpc_resource_check 2>&1 | sed -n 's/^Error: \(not enough unrequested.*\)/\1/p' || true)
+  [[ -z "$headroom" ]] || upgrade_warn "$headroom"
   upgrade_check_memory
   upgrade_end_checks
   upgrade_check_backup

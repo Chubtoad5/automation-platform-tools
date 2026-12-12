@@ -63,6 +63,7 @@ case "$a" in
   *" get volumes.longhorn.io "*) cat "$FX/volumes.json" ;;
   *" get statefulset "*) cat "$FX/replicas" 2>/dev/null ;;
   *" exec postgresql-postgresql-0 "*) [ -e "$FX/standby" ] ;;
+  *" get configmap distpvtcloud-checkpoint-data "*) cat "$FX/ddpc-checkpoint" 2>/dev/null ;;
   *" get configmap checkpoint-data "*) cat "$FX/checkpoint" 2>/dev/null ;;
   *" get configmap nginx-gw-maintenance-config "*) cat "$FX/maintenance" 2>/dev/null || echo false ;;
   *" get secret bootstrap-client-secret "*) printf org-1 | base64 ;;
@@ -81,7 +82,8 @@ token_for() { # token_for <roles as json array>
 api() { # api <roles json> [endpoints status]: a curl that answers as the portal, the orchestrator and the registry do
   token_for "$1" > "$FX/token"; echo "${2:-200}" > "$FX/ep"; echo 200 > "$FX/reg"
   stub curl '
-in=$(cat); printf "%s\n" "$in" >> "$FX/curl-stdin"
+case "$*" in *"-K -"*) in=$(cat); printf "%s\n" "$in" >> "$FX/curl-stdin" ;; esac
+[ ! -e "$FX/bad-cert" ] || exit 60
 case "$*" in
   */api/v1/oidc/token*) if [ -s "$FX/token" ]; then printf "{\"access_token\": \"%s\"}" "$(cat "$FX/token")"; else echo "{\"error\": \"invalid_client\", \"error_description\": \"Invalid client credentials\"}"; fi ;;
   */api/v2/endpoints*) printf "%s\n%s\n" "$(cat "$FX/endpoints" 2>/dev/null || echo "{}")" "$(cat "$FX/ep")" ;;
@@ -247,6 +249,15 @@ client() { DAP_CLIENT_ID=client-1; DAP_CLIENT_SECRET='s3"cr\et'\''x'; UP_PORTAL_
   run grep -F 's3' "$STUB_LOG"; [ "$status" -ne 0 ]
   run grep -F 's3"cr' "$FX/out"; [ "$status" -ne 0 ]
 }
+@test "certificates are checked on every call; a wrong one stops it and says nothing was sent" {
+  client; api '["Orchestrator Administrator"]'
+  upgrade_check_dap_client > "$FX/out"; upgrade_check_dap_registry > "$FX/out"
+  run grep -E '^curl .*( -k|--insecure| -sk)' "$STUB_LOG"; [ "$status" -ne 0 ]
+  run grep '^curl ' "$STUB_LOG"; [[ "$output" == *--cacert* ]]
+  touch "$FX/bad-cert"
+  upgrade_check_dap_client > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]; grep -q 'nothing was sent' "$FX/out"
+  upgrade_check_dap_registry > "$FX/out"; [ "$UPGRADE_STOPS" -eq 2 ]; grep -q 'certificate of the registry' "$FX/out"
+}
 @test "running workflows are a warning" {
   client; api '["Orchestrator Administrator"]'
   echo '{"items": [{"workflow_id": "install", "deployment_id": "vm-1"}]}' > "$FX/executions"
@@ -375,6 +386,20 @@ ready_ddpc() {
 @test "upgrade ddpc: DAP comes first" {
   ready_ddpc; release native-edge-orchestrator deployed 2.1.1.0
   run run_upgrade_ddpc < /dev/null; [ "$status" -eq 1 ]; [[ "$output" == *"Run 'upgrade dap' first"* ]]
+}
+
+@test "upgrade ddpc: its own failed upgrade gets the same command again, never 'already installed'" {
+  ready_ddpc; run run_upgrade_ddpc < /dev/null; [ "$status" -eq 0 ]
+  release dell-distributed-private-cloud failed 4.4.0-0a1075f
+  run run_upgrade_ddpc < /dev/null; [ "$status" -eq 0 ]; [[ "$output" == *"hasn't finished"* ]]
+  rm "$base_dir/ddpc-upgrade-cmd.txt"
+  run run_upgrade_ddpc < /dev/null; [ "$status" -eq 1 ]; [[ "$output" == *"is 'failed'"* ]]; [[ "$output" != *"already installed"* ]]
+}
+@test "upgrade ddpc: a checkpoint from another run stops it, DDPC's or DAP's (F4)" {
+  ready_ddpc; echo INITIATE_IMAGE_LOADER > "$FX/ddpc-checkpoint"
+  run run_upgrade_ddpc < /dev/null; [ "$status" -eq 1 ]; [[ "$output" == *"INITIATE_IMAGE_LOADER"* ]]
+  rm "$FX/ddpc-checkpoint"; echo PORTAL_UPGRADED > "$FX/checkpoint"
+  run run_upgrade_ddpc < /dev/null; [ "$status" -eq 1 ]; [[ "$output" == *"Finish that first"* ]]
 }
 
 # --- verify ---

@@ -20,8 +20,11 @@ Spec 33 (chubtoad-automation).
 - **`install ddpc-bundle` refused a healthy DAP** when a Job had failed once and then succeeded, because Kubernetes keeps
   the failed pod listed. Such a pod no longer counts.
 
+- **A bundle that didn't unpack completely was used anyway,** because `unzip`'s error was ignored. Now the run stops.
+
 ### Changed
 - `uninstall ap-bundle` and `uninstall ddpc-bundle` also remove what `upgrade` staged.
+- `install ap-bundle` and `install ddpc-bundle` point to `upgrade dap` and `upgrade ddpc` when another version is installed.
 
 ## v2.0.0 — 2026-11-28 — DAP 2.1.1.3 and DDPC 4.4.0.0 on RKE2 1.36
 

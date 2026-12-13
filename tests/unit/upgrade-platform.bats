@@ -83,6 +83,7 @@ api() { # api <roles json> [endpoints status]: a curl that answers as the portal
   token_for "$1" > "$FX/token"; echo "${2:-200}" > "$FX/ep"; echo 200 > "$FX/reg"
   stub curl '
 case "$*" in *"-K -"*) in=$(cat); printf "%s\n" "$in" >> "$FX/curl-stdin" ;; esac
+case "$*" in *"-K -"*|*--cacert*) ;; */v2/*) [ ! -e "$FX/host-no-ca" ] || exit 60 ;; esac
 [ ! -e "$FX/bad-cert" ] || exit 60
 case "$*" in
   */api/v1/oidc/token*) if [ -s "$FX/token" ]; then printf "{\"access_token\": \"%s\"}" "$(cat "$FX/token")"; else echo "{\"http_status_code\": 401, \"messages\": [{\"severity\": \"ERROR\", \"message\": \"failed to validate client credentials\"}]}"; fi ;;
@@ -474,4 +475,54 @@ cli() { run env -u PORTAL_FQDN "$BATS_TEST_DIRNAME/../../ap-tools" "$@"; }
   [ ! -e "$UPGRADE_DIR/dap-2.1.1.3" ]; [ ! -e "$base_dir/dap-upgrade-cmd.txt" ]; [ -e "$UPGRADE_DIR/ddpc-4.4.0.0" ]
   run_uninstall_ddpc_bundle > /dev/null
   [ ! -e "$UPGRADE_DIR/ddpc-4.4.0.0" ]; [ ! -e "$base_dir/ddpc-upgrade-cmd.txt" ]
+}
+
+# --- found by the dependency check before v2.1.0 ---
+@test "offline-prep leaves out every unpacked bundle, and with it Dell's logs" {
+  run grep -E "tar -czf .*ap-offline.tar.gz.partial" "$BATS_TEST_DIRNAME/../../ap-tools"
+  [[ "$output" == *"--exclude='ap-install/bundle'"* && "$output" == *"--exclude='ap-install/ddpc-bundle'"* && "$output" == *"--exclude='ap-install/upgrade'"* ]]
+}
+@test "a registry this host's Docker doesn't trust stops both upgrades, until its CA is in certs.d" {
+  api '["Orchestrator Administrator"]'; DOCKER_CERTS_DIR="$FX/certs.d"; UP_CA_FILE="$FX/ca.pem"; : > "$UP_CA_FILE"; touch "$FX/host-no-ca"
+  upgrade_check_dap_registry > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]; grep -q "Docker doesn't trust" "$FX/out"; grep -q 'certs.d/registry.example.com:443/ca.crt' "$FX/out"
+  UPGRADE_STOPS=0; upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]
+  mkdir -p "$DOCKER_CERTS_DIR/registry.example.com:443"; echo ca > "$DOCKER_CERTS_DIR/registry.example.com:443/ca.crt"
+  UPGRADE_STOPS=0; upgrade_check_dap_registry > "$FX/out"; [ "$UPGRADE_STOPS" -eq 0 ]
+}
+@test "a bundle that doesn't unpack completely isn't kept or marked" {
+  echo zip > "$WORKING_DIR/DAP_2.1.1.3.zip"
+  stub unzip 'while [ "$1" != -d ]; do shift; done; echo 2.1.1.3 > "$2/install-upgrade.sh"; exit 50'
+  run extract_dell_bundle "$WORKING_DIR/DAP_2.1.1.3.zip" "$WORKING_DIR/bundle" DAP
+  [ "$status" -eq 1 ]; [[ "$output" == *"didn't unpack completely"* ]]; [ ! -e "$WORKING_DIR/bundle" ]; [ -e "$WORKING_DIR/DAP_2.1.1.3.zip" ]
+  stub unzip 'while [ "$1" != -d ]; do shift; done; echo 2.1.1.3 > "$2/install-upgrade.sh"; exit 1'
+  run extract_dell_bundle "$WORKING_DIR/DAP_2.1.1.3.zip" "$WORKING_DIR/bundle" DAP
+  [ "$status" -eq 0 ]; [ -f "$WORKING_DIR/bundle/$BUNDLE_MARKER" ]
+}
+@test "a Velero backup without the volumes or with resources left out doesn't count" {
+  local now extra; now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  backup() { jq -nc --arg t "$now" --argjson e "$1" '{items: [{metadata: {name: "nightly"}, status: {phase: "Completed", completionTimestamp: $t}, spec: ({includedNamespaces: ["*"]} + $e)}]}' > "$FX/backups.json"; }
+  for extra in '{"snapshotVolumes": false}' '{"excludedResources": ["secrets"]}' '{"orLabelSelectors": [{"matchLabels": {"a": "b"}}]}' '{"includedNamespaceScopedResources": ["configmaps"]}'; do
+    backup "$extra"; run upgrade_check_backup < /dev/null; [ "$status" -eq 1 ] || { echo "accepted: $extra"; return 1; }
+  done
+  for extra in '{}' '{"snapshotVolumes": false, "defaultVolumesToFsBackup": true}' '{"excludedResources": ["events"]}'; do
+    backup "$extra"; run upgrade_check_backup < /dev/null; [ "$status" -eq 0 ] || { echo "refused: $extra"; return 1; }
+  done
+}
+@test "upgrade dap: SKIP_IMAGES_LOADER=true reaches the command, and isn't there otherwise" {
+  UP_DAP_VERSION=2.1.1.0 UP_ORCH_HOST=o.example.com UP_PORTAL_HOST=p.example.com UP_COOKIE_DOMAIN=example.com UP_INGRESS_CLASS=haproxy
+  write_dap_upgrade_command /b "$FX/cmd" 2.1.1.3 > /dev/null; run grep SKIP_IMAGES "$FX/cmd"; [ "$status" -ne 0 ]
+  SKIP_IMAGES_LOADER=true; write_dap_upgrade_command /b "$FX/cmd" 2.1.1.3 > /dev/null
+  grep -qF "  SKIP_IMAGES_LOADER='true' \\" "$FX/cmd"; bash -n <(awk '/^----$/{n++; next} n==1' "$FX/cmd")
+}
+@test "upgrade dap: an out-of-band network stops it, because the command wouldn't carry it over" {
+  api '["Orchestrator Administrator"]'; DAP_CLIENT_ID=id DAP_CLIENT_SECRET=s
+  echo '{"global": {"ingress": {"fqdn": "orchestrator.dap.example.com"}, "oob": {"oobEnabled": true}}}' > "$FX/values-native-edge-orchestrator.json"
+  run run_upgrade_dap < /dev/null; [ "$status" -eq 1 ]; [[ "$output" == *"out-of-band network"* ]]; [ ! -e "$base_dir/dap-upgrade-cmd.txt" ]
+}
+@test "upgrade ddpc: DDPC's own pull secret is checked too when it's there, because Dell's installer logs in with it" {
+  api '["Orchestrator Administrator"]'; UP_CA_FILE="$FX/ca.pem"; : > "$UP_CA_FILE"
+  upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"; [ "$(grep -c 'pull secret' "$FX/out")" -eq 1 ]
+  secret_json distpvtcloud-docker-secret '{"auths": {"old.example.com/dell": {"username": "u", "password": "p"}}}'
+  upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"
+  [ "$UPGRADE_STOPS" -eq 1 ]; grep -q 'distpvtcloud-docker-secret is for old.example.com/dell' "$FX/out"
 }

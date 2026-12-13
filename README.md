@@ -533,7 +533,7 @@ knobs (`IMAGE_LOADER_MAX_RETRIES`, `LOG_LEVEL`). Every one of them is exposed he
 | `DDPC_IMAGE_LOADER_PARALLEL_JOBS` | `5` | Parallel image pushes in the DDPC image loader (`IMAGE_LOADER_PARALLEL_JOBS`). |
 | `DDPC_IMAGE_LOADER_MAX_RETRIES` | `3` | Per-image push retries (`IMAGE_LOADER_MAX_RETRIES`, env-only in Dell's script — emitted as an `env` prefix in the generated command). |
 | `DDPC_INSTALL_TYPE` | `KUBERNETES` | `KUBERNETES` = DDPC inside the orchestrator's own cluster (this tool's model). `VIRTUAL_MACHINE` is Dell's OVA variant and is not exercised by `ap-tools`. |
-| `DDPC_INSTALL_TIMEOUT` | `600` | Helm install/upgrade timeout in seconds (`INSTALL_TIMEOUT`). |
+| `DDPC_INSTALL_TIMEOUT` | `600` | Helm install/upgrade timeout in seconds (`INSTALL_TIMEOUT`). When it isn't set, `upgrade ddpc` uses `1800`. |
 | `DDPC_LOG_LEVEL` | _(empty)_ | Set to `DEBUG` to make Dell's installer echo its helm command (`LOG_LEVEL`, env-only). |
 | `DDPC_REQUIRED_CPU_HEADROOM` | `2` | Pre-flight gate: cores of **unrequested** CPU (allocatable minus what running pods already request) the cluster must have free. DDPC's own installer has no resource check, and a node that passed the DAP gate can still be fully committed by DAP. |
 | `DDPC_REQUIRED_MEM_HEADROOM_GB` | `4` | Pre-flight gate: GB of unrequested memory the cluster must have free. |
@@ -551,7 +551,7 @@ Used by `upgrade dap` and `upgrade ddpc`, together with `AP_BUNDLE_URL` and `DDP
 | `UPGRADE_BACKUP_MAX_AGE_HOURS` | `24` | How old a Velero backup of both DAP namespaces may be. |
 | `UPGRADE_UNTESTED_PATH` | `false` | `true` allows an upgrade between versions this ap-tools wasn't tested with. An older bundle is always refused. |
 | `UPGRADE_VERIFY_TIMEOUT` | `1800` | Seconds `verify` waits for DAP to settle. |
-| `DAP_UPGRADE_REQUIRED_DISK_GB` | `45` | Free disk needed under `ap-install/` to stage the DAP bundle. |
+| `DAP_UPGRADE_REQUIRED_DISK_GB` | `50` | Free disk needed under `ap-install/` to stage the DAP bundle. |
 
 ### RKE2 Kubernetes
 
@@ -911,13 +911,13 @@ sudo ./ap-tools install ddpc-bundle
 Pre-flight checks (all before the ~6 GB download): the Kubernetes API answers and every node is `Ready`;
 the `native-edge-orchestrator` and `dap-portal` helm releases are `deployed` and the orchestrator's app
 version equals `DDPC_REQUIRED_DAP_VERSION`; no pod in `kube-system` / `dell-portal` / `dell-orchestrator`
-is outside `Running`/`Completed`; `ORCHESTRATOR_FQDN` is a host actually served by the orchestrator
+is outside `Running`/`Completed` (a failed attempt of a Job that has since completed doesn't count); `ORCHESTRATOR_FQDN` is a host actually served by the orchestrator
 ingress (this becomes DDPC's `DAPO_HOST`); the registry answers on `/v2/` (credentials verified when
 `-registry` is given, CA trust verified when it is not); the cluster has `DDPC_REQUIRED_CPU_HEADROOM` /
 `DDPC_REQUIRED_MEM_HEADROOM_GB` **unrequested** capacity and `DDPC_REQUIRED_DISK_GB` free under
 `ap-install/`; NTP is synchronised. An already-deployed DDPC release is reported, not refused — the
-generated command is a safe re-run (Dell's installer skips a same-version install, retries a failed one
-and upgrades a newer bundle), and `install ddpc-bundle` itself re-runs without re-downloading,
+generated command is a safe re-run (Dell's installer skips a same-version install and retries a failed one).
+For a newer bundle, use [`upgrade ddpc`](#upgrading-dap-and-ddpc) instead, and `install ddpc-bundle` itself re-runs without re-downloading,
 re-extracting or restarting docker.
 
 Everything DDPC deploys lands in the orchestrator namespace (10 single-replica services, no PVCs) and its
@@ -927,6 +927,7 @@ UI/API routes are added to DAP's existing gateway — no new DNS records or ingr
 
 Tested: **DAP 2.1.1.0 → 2.1.1.3**, then **DDPC 4.3.0.0 → 4.4.0.0**. Upgrade DAP first. Other versions need
 `UPGRADE_UNTESTED_PATH=true`; check with Dell that the upgrade is supported. Run this on a server node of the cluster.
+These commands were tested on a single online node. Multi-node, air-gapped and IP-address setups haven't been tested with them.
 
 **1. Make an API client** for `upgrade dap`, in the DAP **portal**. Its role must be an **orchestrator** one:
 
@@ -964,7 +965,8 @@ on the old one. Upgrade those from the orchestrator's UI; ap-tools doesn't.
 
 **What to know:**
 - **The checks change nothing, and list every problem at once.** Nodes, pods, Helm releases, storage, the portal's
-  database, the API client, the registry login, disk and the backup must all be right before a command is written.
+  database, the API client, the registry login, disk and the backup must all be right before a command is written. Only
+  Dell's list of Kubernetes and Helm versions is checked after the download, because it's inside the bundle.
 - **Host names, cookie domain and registry come from the running cluster,** not from your settings. When you set one that
   differs, the command stops and shows both.
 - **Users can't use DAP for part of the upgrade.** VMs on DDPC endpoints keep running. On one cluster of three 24 GB

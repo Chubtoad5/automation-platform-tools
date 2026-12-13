@@ -129,7 +129,7 @@ UPGRADE_BACKUP_CONFIRMED="${UPGRADE_BACKUP_CONFIRMED:-false}"  # true = you have
 UPGRADE_BACKUP_MAX_AGE_HOURS="${UPGRADE_BACKUP_MAX_AGE_HOURS:-24}"  # how old a Velero backup of both DAP namespaces may be
 UPGRADE_UNTESTED_PATH="${UPGRADE_UNTESTED_PATH:-false}"  # true = allow an upgrade between versions this ap-tools wasn't tested with. Downgrades are always refused
 UPGRADE_VERIFY_TIMEOUT="${UPGRADE_VERIFY_TIMEOUT:-1800}"  # seconds 'upgrade dap|ddpc verify' waits for DAP to settle
-DAP_UPGRADE_REQUIRED_DISK_GB="${DAP_UPGRADE_REQUIRED_DISK_GB:-45}"  # free disk (GB) under ap-install/ to stage the DAP bundle
+DAP_UPGRADE_REQUIRED_DISK_GB="${DAP_UPGRADE_REQUIRED_DISK_GB:-50}"  # free disk (GB) under ap-install/ to stage the DAP bundle
 
 # Harbor Configuration
 HARBOR_VERSION="${HARBOR_VERSION:-2.15.0}"
@@ -309,6 +309,7 @@ mgmt_if=$(ip -o -4 addr show | awk -v ip="$MGMT_IP" '$4 ~ "^"ip"/" {print $2; ex
 WORKING_DIR="$base_dir/ap-install"
 DDPC_BUNDLE_DIR="$WORKING_DIR/ddpc-bundle"   # install-time extraction of the DDPC zip (sibling of ap-install/bundle)
 UPGRADE_DIR="$WORKING_DIR/upgrade"           # 'upgrade dap|ddpc': one folder per version, e.g. dap-2.1.1.3
+DOCKER_CERTS_DIR="/etc/docker/certs.d"       # where Docker looks for a registry's own CA
 BUNDLE_MARKER=".ap-tools-bundle"             # in an unpacked Dell bundle: the name of the zip it came from (spec 33)
 DAP_TESTED_UPGRADE="2.1.1.0>2.1.1.3"         # the upgrades this release was tested with, from>to
 DDPC_TESTED_UPGRADE="4.3.0.0>4.4.0.0"
@@ -903,6 +904,28 @@ tls_refused () {
   [[ $rc -eq 60 ]]
 }
 
+upgrade_check_host_registry () {
+  # upgrade_check_host_registry <registry url> - Dell's installer logs in with this host's Docker, which trusts the system's
+  # CAs and /etc/docker/certs.d/<registry>/, not the CA in the cluster. Without it the run fails after the 16 GB upload,
+  # and blames the password. Says nothing when the certificate is fine or the registry doesn't answer.
+  local host="${1#*//}" ca rc=0
+  host="${host%%/*}"
+  curl -s -o /dev/null --connect-timeout 10 --max-time 20 "https://$host/v2/" 2>/dev/null || rc=$?
+  [[ $rc -eq 60 ]] || return 0
+  if tls_refused "$host"; then
+    return 0   # nobody trusts it, which the check of the login has already said
+  fi
+  for ca in "$DOCKER_CERTS_DIR/$host"/*.crt; do
+    if [[ -f "$ca" ]] && curl -s -o /dev/null --cacert "$ca" --connect-timeout 10 --max-time 20 "https://$host/v2/" 2>/dev/null; then
+      return 0
+    fi
+  done
+  upgrade_stop "this host's Docker doesn't trust the certificate of the registry $host, so Dell's installer couldn't log in." \
+    "Put the registry's CA back, then run this again:" \
+    "sudo mkdir -p $DOCKER_CERTS_DIR/$host" \
+    "kubectl -n $ORCHESTRATOR_NAMESPACE get secret eo-registry-secret -o jsonpath='{.data.registry\.crt}' | base64 -d | sudo tee $DOCKER_CERTS_DIR/$host/ca.crt"
+}
+
 curl_quote () {
   # curl_quote <value> - <value> quoted for a curl config file
   local v=${1//\\/\\\\}
@@ -1162,7 +1185,10 @@ upgrade_check_backup () {
         | select((.spec.includedNamespaces // ["*"]) as $i | ($i | length) == 0 or ($i | index("*")) != null or (($i | index($o)) != null and ($i | index($p)) != null))
         | select((.spec.excludedNamespaces // []) as $e | ($e | index($o)) == null and ($e | index($p)) == null)
         | select((.spec.includedResources // []) as $r | ($r | length) == 0 or ($r | index("*")) != null)
-        | select(.spec.labelSelector == null)
+        | select(.spec.labelSelector == null and ((.spec.orLabelSelectors // []) | length) == 0)
+        | select((.spec.includedNamespaceScopedResources // []) as $r | ($r | length) == 0 or ($r | index("*")) != null)
+        | select([(.spec.excludedResources // [])[], (.spec.excludedNamespaceScopedResources // [])[]] - ["events", "events.events.k8s.io"] == [])
+        | select(.spec.snapshotVolumes != false or .spec.defaultVolumesToFsBackup == true)
         | select((now - (.status.completionTimestamp | fromdateiso8601)) < $h * 3600)]
       | sort_by(.status.completionTimestamp) | last | if . == null then empty else "\(.metadata.name), finished \(.status.completionTimestamp)" end' 2>/dev/null || true)
   fi
@@ -1206,7 +1232,10 @@ upgrade_stage_bundle () {
 upgrade_check_platform_versions () {
   # upgrade_check_platform_versions <bundle dir> - check 5: the Kubernetes and Helm versions Dell's DAP bundle accepts
   local matrix="$1/.resources/compatibility.matrix" k8s helm want name have v ok
-  [[ -f "$matrix" ]] || return 0
+  if [[ ! -f "$matrix" ]]; then
+    upgrade_warn "the bundle has no list of the Kubernetes and Helm versions it accepts, so they weren't checked."
+    return 0
+  fi
   k8s=$(kubectl version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // empty' 2>/dev/null || true)
   helm=$("$UPGRADE_HELM" version --template '{{.Version}}' 2>/dev/null || true)
   for name in kube_server helm; do
@@ -1244,7 +1273,7 @@ run_upgrade_dap () {
   cmd_file="$base_dir/dap-upgrade-cmd.txt"
   zip_to=$(norm_version "$bundle_file")
   dir="$UPGRADE_DIR/dap-${zip_to:-${bundle_file%.zip}}"
-  echo "  Checking the running platform. Nothing is changed or downloaded until these pass."
+  echo "  Checking the running platform. Its state isn't changed, and the bundle isn't downloaded until these pass."
   upgrade_check_cluster
   # A checkpoint means an earlier run of Dell's installer didn't finish. It resumes from it without comparing versions (F4).
   checkpoint=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get configmap checkpoint-data -o jsonpath='{.data.CHECKPOINT}' 2>/dev/null || true)
@@ -1283,6 +1312,10 @@ run_upgrade_dap () {
   [[ -z "$zip_to" || "${UP_DAP_INFO%% *}" != "deployed" ]] || upgrade_check_version DAP "$UP_DAP_VERSION" "$zip_to" "$DAP_TESTED_UPGRADE" AP_BUNDLE_URL
   if [[ "$UP_IP_MODE" == "true" && "${UPGRADE_UNTESTED_PATH,,}" != "true" ]]; then
     upgrade_stop "this DAP is set up by IP address, which hasn't been tested with this command." "Set UPGRADE_UNTESTED_PATH=true to go on."
+  fi
+  if [[ "$(helm_value native-edge-orchestrator "$ORCHESTRATOR_NAMESPACE" '.global.oob.oobEnabled')" == "true" ]]; then
+    upgrade_stop "this DAP uses an out-of-band network (OOB_ENABLED), which this command doesn't carry over; the upgrade would drop it." \
+      "Run Dell's install-upgrade.sh yourself, with the same OOB_ settings as the install."
   fi
   upgrade_check_release "the orchestrator" "$UP_DAP_INFO"
   upgrade_check_release "the portal" "$UP_PORTAL_INFO"
@@ -1370,11 +1403,14 @@ upgrade_check_dap_registry () {
   IFS=$'\t' read -r url user pass <<< "$sec"
   # @tsv writes a backslash as \\
   upgrade_check_registry_secret "DAP's own login (eo-registry-secret)" "$url" "${user//\\\\/\\}" "${pass//\\\\/\\}"
+  upgrade_check_host_registry "$url"
 }
 
 write_dap_upgrade_command () {
   # write_dap_upgrade_command <bundle dir> <command file> <version>
-  local class_line=""
+  local class_line="" skip_line=""
+  [[ "${SKIP_IMAGES_LOADER,,}" != "true" ]] || skip_line="
+  SKIP_IMAGES_LOADER='true' \\"
   [[ -z "$UP_INGRESS_CLASS" ]] || class_line="
   PORTAL_INGRESS_CLASS_NAME=$(sq "$UP_INGRESS_CLASS") \\"
   echo ""
@@ -1398,7 +1434,7 @@ sudo $1/install-upgrade.sh \\
   PORTAL_COOKIE_DOMAIN=$(sq "$UP_COOKIE_DOMAIN") \\$class_line
   NAMESPACE=$(sq "$ORCHESTRATOR_NAMESPACE") \\
   PORTAL_NAMESPACE=$(sq "$PORTAL_NAMESPACE") \\
-  IMAGE_LOADER_THREAD_COUNT=$(sq "$IMAGE_LOADER_THREAD_COUNT") \\
+  IMAGE_LOADER_THREAD_COUNT=$(sq "$IMAGE_LOADER_THREAD_COUNT") \\$skip_line
   CLIENT_ID=$(sq "$DAP_CLIENT_ID") \\
   CLIENT_SECRET=$(sq "$DAP_CLIENT_SECRET")
 ----
@@ -1412,7 +1448,7 @@ run_upgrade_ddpc () {
   cmd_file="$base_dir/ddpc-upgrade-cmd.txt"
   zip_to=$(norm_version "$ddpc_bundle_file")
   dir="$UPGRADE_DIR/ddpc-${zip_to:-${ddpc_bundle_file%.zip}}"
-  echo "  Checking the running platform. Nothing is changed or downloaded until these pass."
+  echo "  Checking the running platform. Its state isn't changed, and the bundle isn't downloaded until these pass."
   upgrade_check_cluster
   if [[ -z "$UP_DDPC_INFO" ]]; then
     upgrade_stop "Dell Distributed Private Cloud isn't installed here. To add it, use 'install ddpc-bundle'."
@@ -1472,13 +1508,13 @@ run_upgrade_ddpc () {
 upgrade_check_ddpc_registry () {
   # upgrade_check_ddpc_registry <repository DDPC's images are in now> - without -registry the new pods pull with DAP's
   # docker-secret; with it, with distpvtcloud-docker-secret, which Dell's upgrade doesn't create (F8).
-  local repo="$1" name auth url user pass
+  local repo="$1" name names
   if [[ -z "$repo" ]]; then
     upgrade_stop "couldn't read which registry the DDPC add-on pulls from."
     return 0
   fi
   if [[ $REGISTRY_MODE == "1" ]]; then
-    name=distpvtcloud-docker-secret
+    names=distpvtcloud-docker-secret
     if [[ "${REGISTRY_INFO}/${REGISTRY_PROJECT_NAME}" != "$repo" ]]; then
       upgrade_stop "-registry gives $REGISTRY_INFO/$REGISTRY_PROJECT_NAME, but the DDPC add-on's images are in $repo." \
         "Moving them to another registry isn't part of an upgrade. Leave out -registry, or set REGISTRY_PROJECT_NAME."
@@ -1488,8 +1524,19 @@ upgrade_check_ddpc_registry () {
     fi
     upgrade_check_registry_secret "the -registry login" "$repo" "$REG_USER" "$REG_PASS"
   else
-    name=docker-secret
+    # The pods pull with the first. Dell's installer logs in with the second to push the images, when it's there.
+    names="docker-secret distpvtcloud-docker-secret"
+    [[ -n "$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret distpvtcloud-docker-secret -o name 2>/dev/null || true)" ]] || names=docker-secret
   fi
+  for name in $names; do
+    upgrade_check_pull_secret "$name" "$repo"
+  done
+  upgrade_check_host_registry "$repo"
+}
+
+upgrade_check_pull_secret () {
+  # upgrade_check_pull_secret <secret> <repository> - it's there, it's for this repository, and the registry accepts it
+  local name="$1" repo="$2" auth url user pass
   auth=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret "$name" -o json 2>/dev/null | jq -r '.data[".dockerconfigjson"] | @base64d | fromjson | .auths | to_entries[0] | [.key, .value.username, .value.password] | map(. // "") | @tsv' 2>/dev/null || true)
   if [[ -z "$auth" ]]; then
     if [[ $REGISTRY_MODE == "1" ]]; then
@@ -2427,6 +2474,18 @@ resolve_reg_cert_path () {
   echo ""
 }
 
+unzip_dell () {
+  # unzip_dell <zip> <dir> - a zip that doesn't unpack completely ends the run and takes the folder with it. Otherwise the
+  # half-unpacked tree would be marked as complete and used on every later run. unzip's 1 is only a warning.
+  local rc=0
+  unzip -o "$1" -d "$2" > /dev/null 2>&1 || rc=$?
+  [[ $rc -gt 1 ]] || return 0
+  rm -rf "${2:?}"
+  echo "Error: $(basename "$1") didn't unpack completely (unzip exit code $rc). The disk may be full, or the zip damaged."
+  echo "  Free now: $(df -h --output=avail "$(dirname "$2")" 2>/dev/null | tail -n 1 | xargs) under $(dirname "$2"). If that's enough, delete the zip in $WORKING_DIR and run this again."
+  exit 1
+}
+
 extract_dell_bundle () {
   # $1 = zip, $2 = extraction dir, $3 = label. Idempotent: a tree extracted from this zip is left alone; one from
   # another zip is replaced (F1, spec 33: it used to be kept, and the old version's command came out). Dell ships a
@@ -2447,12 +2506,12 @@ extract_dell_bundle () {
   fi
   echo "  Extracting $label bundle, this may take several minutes..."
   mkdir -p "$dir"
-  unzip -o "$zip" -d "$dir" > /dev/null 2>&1 || true
+  unzip_dell "$zip" "$dir"
   if [[ ! -f "$dir/install-upgrade.sh" ]]; then
     local inner
     for inner in "$dir"/*.zip; do
       if [[ -f "$inner" ]]; then
-        unzip -o "$inner" -d "$dir" > /dev/null 2>&1 || true
+        unzip_dell "$inner" "$dir"
         rm -f "$inner"
       fi
     done
@@ -2702,7 +2761,7 @@ ddpc_preflight_checks () {
   DDPC_EXISTING_RELEASE=$($helm_bin ls -n "$ORCHESTRATOR_NAMESPACE" -o json 2>/dev/null | jq -r '.[] | select(.name == "dell-distributed-private-cloud") | "\(.status) \(.app_version)"' 2>/dev/null || true)
   if [[ -n "$DDPC_EXISTING_RELEASE" ]]; then
     echo "  NOTE: a DDPC release is already present ($DDPC_EXISTING_RELEASE). Re-running the generated command is safe:"
-    echo "  same version -> Dell's installer skips; failed -> it retries; newer bundle -> it upgrades."
+    echo "  same version -> Dell's installer skips; failed -> it retries. For a newer bundle, use 'upgrade ddpc' instead."
   else
     local leftover
     leftover=$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get pods -l 'hzp-app in (hzp-compute-svc,hzp-ece-firmwareupdate-svc,hzp-fru-cru-svc,hzp-oe-template-mgr-svc,hzp-recovery-svc,hzp-time-svc,hzp-health-check-svc,fido-manufacturer)' --no-headers 2>/dev/null | wc -l)
@@ -3933,7 +3992,8 @@ create_offline_prep_archive () {
     # offline-prep runs on a host that already did 'install ap-bundle', shipping
     # it alongside the zip doubles the archive (~38G tree + ~19G zip carrying the
     # same payload). The air-gapped target re-extracts from the zip anyway.
-    if ! tar -czf "$base_dir/ap-offline.tar.gz.partial" -C "$base_dir" --exclude='ap-install/bundle' --exclude='ap-install/ddpc-bundle' ap-install ap-tools LICENSES $extra_files; then
+    # These folders, and ap-install/upgrade, also hold the logs of Dell's installer, which must not leave this host.
+    if ! tar -czf "$base_dir/ap-offline.tar.gz.partial" -C "$base_dir" --exclude='ap-install/bundle' --exclude='ap-install/ddpc-bundle' --exclude='ap-install/upgrade' ap-install ap-tools LICENSES $extra_files; then
         rm -f "$base_dir/ap-offline.tar.gz.partial"
         echo "Error: failed to create ap-offline.tar.gz (disk space?). No archive was left behind."
         exit 1
@@ -4609,6 +4669,16 @@ EOF
     state_set AP_CMD_FILE "$base_dir/ap-install-upgrade-cmd.txt"
     mask_secret "$(cat $base_dir/ap-install-upgrade-cmd.txt)"
     echo "  (The unmasked command block, including the registry password, is in $base_dir/ap-install-upgrade-cmd.txt - mode 0600.)"
+    local dap_now dap_bundle
+    UPGRADE_HELM=$(ddpc_helm_bin)
+    dap_now=$(helm_release_info native-edge-orchestrator "$ORCHESTRATOR_NAMESPACE")
+    dap_now=$(norm_version "${dap_now#* }")
+    dap_bundle=$(dell_bundle_version "$WORKING_DIR/bundle")
+    if [[ -n "$dap_now" && -n "$dap_bundle" && "$dap_now" != "$dap_bundle" ]]; then
+      echo ""
+      echo "WARNING: DAP $dap_now is installed, and this bundle is $dap_bundle. To upgrade it, don't run the command above. Use"
+      echo "  sudo ./$SCRIPT_NAME upgrade dap"
+    fi
   fi
   if [[ $INSTALL_TYPE == "ddpc-bundle" ]]; then
     # Same secret hygiene as ap-bundle (AP-11): 0600 file, masked stdout.
@@ -4640,7 +4710,18 @@ EOF
   INSTALL_TYPE=$(sq "$DDPC_INSTALL_TYPE") \\
   INSTALL_TIMEOUT=$(sq "$DDPC_INSTALL_TIMEOUT")"
     local existing_note=""
-    [[ -n "$DDPC_EXISTING_RELEASE" ]] && existing_note="NOTE: DDPC release already present ($DDPC_EXISTING_RELEASE) - the command below is a safe re-run/upgrade."
+    if [[ -n "$DDPC_EXISTING_RELEASE" ]]; then
+      local have want
+      have=$(norm_version "${DDPC_EXISTING_RELEASE#* }")
+      want=$(dell_bundle_version "$DDPC_BUNDLE_DIR")
+      if [[ -n "$have" && -n "$want" && "$have" != "$want" ]]; then
+        existing_note="WARNING: DDPC $have is installed, and this bundle is $want. To upgrade it, don't run the command below. Use
+  sudo ./$SCRIPT_NAME upgrade ddpc
+which first checks the backup, the pull secret and the platform, and gives the upgrade more time."
+      else
+        existing_note="NOTE: DDPC release already present ($DDPC_EXISTING_RELEASE) - the command below is a safe re-run."
+      fi
+    fi
     rm -f "$cmd_file"
     touch "$cmd_file"
     chmod 600 "$cmd_file"

@@ -229,6 +229,7 @@ Guides for Harbor, air-gapped installs, other Linux distributions and multi-node
 | **Monitoring** | Deploys kube-prometheus-stack and Fluent Bit with remote-write to an external Prometheus/Loki host and ServiceMonitor auto-discovery. |
 | **Air-Gapped / Offline** | Packages all binaries, images, and charts into `ap-offline.tar.gz` for fully disconnected installations. |
 | **Registry Push** | Pulls all required container images and pushes them to a user-specified registry. |
+| **DAP and DDPC Upgrade** | Checks a running DAP or its DDPC add-on, stages the new bundle, writes the upgrade command, and verifies the result afterwards. |
 | **RKE2 Upgrade** | Upgrades RKE2 cluster nodes (server, agent, or both) to a target version using system-upgrade-controller. |
 | **Cluster Join** | Joins additional server or agent nodes to an existing RKE2 cluster. |
 | **Uninstall** | Per-component `uninstall` flows that revert only what ap-tools and its sub-installers changed, driven by recorded install state (`/var/lib/ap-tools/state.env`). |
@@ -281,9 +282,15 @@ Prints the `ap-tools` version and the release of each sub-tool it fetches, plus 
 `ap-offline.tar.gz` holds. It changes nothing, needs no root, and can't be combined with other commands or options. See
 [Sub-tool releases](#sub-tool-releases).
 
+#### `upgrade dap [verify]` and `upgrade ddpc [verify]`
+
+Upgrades a running Dell Automation Platform, or its DDPC add-on, to the version in `AP_BUNDLE_URL` or `DDPC_BUNDLE_URL`. Like `install ap-bundle`, they check, stage the bundle and write the command; you run it. With `verify`, they check the result afterwards. See [Upgrading DAP and DDPC](#upgrading-dap-and-ddpc).
+
+`upgrade dap` needs an API client with an **orchestrator** admin role (`DAP_CLIENT_ID`, `DAP_CLIENT_SECRET`). `upgrade ddpc` needs none. `-registry` is only for `upgrade ddpc`, and rarely needed.
+
 #### `upgrade rke2 <server|agent|both> <stable|version>`
 
-Upgrades RKE2 cluster nodes using the system-upgrade-controller. Only `rke2` is supported as an upgrade target at this time. Delegates to `rke2_installer.sh`.
+Upgrades RKE2 cluster nodes using the system-upgrade-controller. Delegates to `rke2_installer.sh`.
 
 | Parameter | Description |
 |:----------|:------------|
@@ -333,8 +340,8 @@ own state files for the same purpose.
 | `dns-server` | **Destructive.** Delegates to `technitium_dns_installer.sh uninstall`: stops and removes the DNS server and restores this host's resolver from the installer's own recorded state. Zone/config data in `/etc/dns` is kept unless `PURGE_DATA=true`; the .NET runtime stays unless `DNS_REMOVE_DOTNET=true`. Only explicitly-set values are forwarded. Hosts that resolve through this server lose name resolution. **Reinstalling after a keep-data uninstall:** the preserved `/etc/dns` still holds the admin password, so the next `install dns-server` must use the same `DNS_ADMIN_PASSWORD` (or pass the old one as `DNS_ADMIN_CURRENT_PASSWORD`); `PURGE_DATA=true` resets to factory. |
 | `velero` | Removes Velero from the cluster (namespace, CRDs, VolumeSnapshotClass, CLI). **S3 backups are kept.** |
 | `monitoring` | `helm uninstall` of kube-prometheus-stack + Fluent Bit and removal of the `monitoring` namespace. The external monitoring host is not touched. |
-| `ap-bundle` | Removes the DAP **staging**: registry CA from the system trust store, the docker `certs.d` entry, the extracted `bundle/` tree, and `ap-install-upgrade-cmd.txt`. It does **not** uninstall DAP itself — DAP runs inside the cluster and is removed with `uninstall rke2` (or Dell's own procedure) — and does **not** remove docker. |
-| `ddpc-bundle` | Removes the DDPC **staging**: the extracted `ddpc-bundle/` tree, `ddpc-install-upgrade-cmd.txt` (the zip is kept unless `--purge-cache`), and the registry CA / docker `certs.d` entry **only if** `install ddpc-bundle -registry` targeted a registry other than the one DAP itself uses (the ap-bundle registry trust stays). It does **not** uninstall DDPC itself — it prints the `helm uninstall` + configmap/secret cleanup commands that do. |
+| `ap-bundle` | Removes the DAP **staging**: registry CA from the system trust store, the docker `certs.d` entry, the extracted `bundle/` tree, `ap-install-upgrade-cmd.txt`, and what `upgrade dap` staged. It does **not** uninstall DAP itself — DAP runs inside the cluster and is removed with `uninstall rke2` (or Dell's own procedure) — and does **not** remove docker. |
+| `ddpc-bundle` | Removes the DDPC **staging**: the extracted `ddpc-bundle/` tree, `ddpc-install-upgrade-cmd.txt`, what `upgrade ddpc` staged (the zip is kept unless `--purge-cache`), and the registry CA / docker `certs.d` entry **only if** `install ddpc-bundle -registry` targeted a registry other than the one DAP itself uses (the ap-bundle registry trust stays). It does **not** uninstall DDPC itself — it prints the `helm uninstall` + configmap/secret cleanup commands that do. |
 
 Destructive targets (`rke2`, `harbor`, `swfs`, `dns-server`) require typing `yes-destroy` at a prompt.
 Set `AP_ASSUME_YES=true` to skip the prompt in automation.
@@ -383,7 +390,7 @@ Valid with: `install rke2`, `join server`.
 
 Configures a private registry for container images. The value must be an FQDN or IPv4 address with a port (e.g., `registry.lab:8443`). Do not include `https://`.
 
-Valid with: `install rke2`, `install ap-bundle`, `install ddpc-bundle`, `install swfs`, `push`, `join`, `upgrade rke2`.
+Valid with: `install rke2`, `install ap-bundle`, `install ddpc-bundle`, `install swfs`, `push`, `join`, `upgrade rke2`, `upgrade ddpc`.
 
 Any password works as typed (spec 21): ap-tools passes it to each sub-tool as one argument, so spaces, `*`, `?`, `[`
 and every other symbol arrive whole. Put it in single quotes on the command line, so your shell leaves it alone, for
@@ -423,6 +430,11 @@ The script validates argument combinations at startup. The following table shows
 | `join server <fqdn> <token> -registry <r> <u> <p> -tls-san <fqdn>` | `./ap-tools join server node1.lab K10... -registry reg.lab:443 admin 'pass' -tls-san cluster.lab` |
 | `join agent <fqdn> <token>` | `./ap-tools join agent node1.lab K10...` |
 | `join agent <fqdn> <token> -registry <r> <u> <p>` | `./ap-tools join agent node1.lab K10... -registry reg.lab:443 admin 'pass'` |
+| `upgrade dap` | `./ap-tools upgrade dap` |
+| `upgrade dap verify` | `./ap-tools upgrade dap verify` |
+| `upgrade ddpc` | `./ap-tools upgrade ddpc` |
+| `upgrade ddpc -registry <r> <u> <p>` | `./ap-tools upgrade ddpc -registry reg.lab:443 admin 'pass'` (only when DDPC was installed with `-registry`) |
+| `upgrade ddpc verify` | `./ap-tools upgrade ddpc verify` |
 | `upgrade rke2 server <version>` | `./ap-tools upgrade rke2 server v1.35.10+rke2r1` |
 | `upgrade rke2 agent <version>` | `./ap-tools upgrade rke2 agent v1.35.10+rke2r1` |
 | `upgrade rke2 both <version>` | `./ap-tools upgrade rke2 both v1.36.6+rke2r1` |
@@ -521,11 +533,25 @@ knobs (`IMAGE_LOADER_MAX_RETRIES`, `LOG_LEVEL`). Every one of them is exposed he
 | `DDPC_IMAGE_LOADER_PARALLEL_JOBS` | `5` | Parallel image pushes in the DDPC image loader (`IMAGE_LOADER_PARALLEL_JOBS`). |
 | `DDPC_IMAGE_LOADER_MAX_RETRIES` | `3` | Per-image push retries (`IMAGE_LOADER_MAX_RETRIES`, env-only in Dell's script — emitted as an `env` prefix in the generated command). |
 | `DDPC_INSTALL_TYPE` | `KUBERNETES` | `KUBERNETES` = DDPC inside the orchestrator's own cluster (this tool's model). `VIRTUAL_MACHINE` is Dell's OVA variant and is not exercised by `ap-tools`. |
-| `DDPC_INSTALL_TIMEOUT` | `600` | Helm install/upgrade timeout in seconds (`INSTALL_TIMEOUT`). |
+| `DDPC_INSTALL_TIMEOUT` | `600` | Helm install/upgrade timeout in seconds (`INSTALL_TIMEOUT`). When it isn't set, `upgrade ddpc` uses `1800`. |
 | `DDPC_LOG_LEVEL` | _(empty)_ | Set to `DEBUG` to make Dell's installer echo its helm command (`LOG_LEVEL`, env-only). |
 | `DDPC_REQUIRED_CPU_HEADROOM` | `2` | Pre-flight gate: cores of **unrequested** CPU (allocatable minus what running pods already request) the cluster must have free. DDPC's own installer has no resource check, and a node that passed the DAP gate can still be fully committed by DAP. |
 | `DDPC_REQUIRED_MEM_HEADROOM_GB` | `4` | Pre-flight gate: GB of unrequested memory the cluster must have free. |
 | `DDPC_REQUIRED_DISK_GB` | `30` | Pre-flight gate: free disk under `ap-install/` — 6 GB zip + 6 GB extraction + ~9 GB transient docker load + ~9 GB of DDPC images pulled into containerd (a validated install grew the node by 23 GB). |
+
+### Upgrading DAP and DDPC
+
+Used by `upgrade dap` and `upgrade ddpc`, together with `AP_BUNDLE_URL` and `DDPC_BUNDLE_URL` above.
+
+| Variable | Default | Description |
+|:---------|:--------|:------------|
+| `DAP_CLIENT_ID` | _(empty)_ | ID of the API client `upgrade dap` uses. Create it in the DAP **portal**, with an **orchestrator** role: `Orchestrator Administrator` or `Orchestrator Operational Manager`. A portal role alone isn't enough. |
+| `DAP_CLIENT_SECRET` | _(empty)_ | That client's secret. It's written to `dap-upgrade-cmd.txt`, which only root can read. |
+| `UPGRADE_BACKUP_CONFIRMED` | `false` | `true` when you have a backup other than a recent Velero one, such as a snapshot of every node. |
+| `UPGRADE_BACKUP_MAX_AGE_HOURS` | `24` | How old a Velero backup of both DAP namespaces may be. |
+| `UPGRADE_UNTESTED_PATH` | `false` | `true` allows an upgrade between versions this ap-tools wasn't tested with. An older bundle is always refused. |
+| `UPGRADE_VERIFY_TIMEOUT` | `1800` | Seconds `verify` waits for DAP to settle. |
+| `DAP_UPGRADE_REQUIRED_DISK_GB` | `50` | Free disk needed under `ap-install/` to stage the DAP bundle. |
 
 ### RKE2 Kubernetes
 
@@ -885,17 +911,87 @@ sudo ./ap-tools install ddpc-bundle
 Pre-flight checks (all before the ~6 GB download): the Kubernetes API answers and every node is `Ready`;
 the `native-edge-orchestrator` and `dap-portal` helm releases are `deployed` and the orchestrator's app
 version equals `DDPC_REQUIRED_DAP_VERSION`; no pod in `kube-system` / `dell-portal` / `dell-orchestrator`
-is outside `Running`/`Completed`; `ORCHESTRATOR_FQDN` is a host actually served by the orchestrator
+is outside `Running`/`Completed` (a failed attempt of a Job that has since completed doesn't count); `ORCHESTRATOR_FQDN` is a host actually served by the orchestrator
 ingress (this becomes DDPC's `DAPO_HOST`); the registry answers on `/v2/` (credentials verified when
 `-registry` is given, CA trust verified when it is not); the cluster has `DDPC_REQUIRED_CPU_HEADROOM` /
 `DDPC_REQUIRED_MEM_HEADROOM_GB` **unrequested** capacity and `DDPC_REQUIRED_DISK_GB` free under
 `ap-install/`; NTP is synchronised. An already-deployed DDPC release is reported, not refused — the
-generated command is a safe re-run (Dell's installer skips a same-version install, retries a failed one
-and upgrades a newer bundle), and `install ddpc-bundle` itself re-runs without re-downloading,
+generated command is a safe re-run (Dell's installer skips a same-version install and retries a failed one).
+For a newer bundle, use [`upgrade ddpc`](#upgrading-dap-and-ddpc) instead. `install ddpc-bundle` itself re-runs without re-downloading,
 re-extracting or restarting docker.
 
 Everything DDPC deploys lands in the orchestrator namespace (10 single-replica services, no PVCs) and its
 UI/API routes are added to DAP's existing gateway — no new DNS records or ingress are needed.
+
+### Upgrading DAP and DDPC
+
+Tested: **DAP 2.1.1.0 → 2.1.1.3**, then **DDPC 4.3.0.0 → 4.4.0.0**. Upgrade DAP first. Other versions need
+`UPGRADE_UNTESTED_PATH=true`; check with Dell that the upgrade is supported. Run this on a server node of the cluster.
+These commands were tested on a single online node. Multi-node, air-gapped and IP-address setups haven't been tested with them.
+
+**1. Make an API client** for `upgrade dap`, in the DAP **portal**. Its role must be an **orchestrator** one:
+
+| Role of the API client | Works for `upgrade dap` |
+|:-----------------------|:------------------------|
+| `Orchestrator Administrator`, `Orchestrator Operational Manager` | Yes |
+| `Portal Administrator`, `Portal Operational Manager`, `Portal Viewer` on their own | No. The client can log in, but the orchestrator refuses it |
+| `Orchestrator Application Admin`, `Orchestrator Viewer` on their own | No. The client can log in, but the orchestrator's upgrade API refuses it |
+
+Dell's installer uploads the bundle to the orchestrator and starts the upgrade there, so the orchestrator decides.
+ap-tools reads the role before anything is changed, and says which one is needed when it's wrong. `upgrade ddpc` needs no client.
+
+**2. Make a backup.** See [Backups before an upgrade](#backups-before-an-upgrade).
+
+**3. Upgrade DAP.**
+
+```bash
+# Checks the platform, then downloads and unpacks the bundle, and writes dap-upgrade-cmd.txt
+sudo DAP_CLIENT_ID='<id>' DAP_CLIENT_SECRET='<secret>' ./ap-tools upgrade dap
+
+# Run the command in dap-upgrade-cmd.txt, inside tmux or screen. Then:
+sudo DAP_CLIENT_ID='<id>' DAP_CLIENT_SECRET='<secret>' ./ap-tools upgrade dap verify
+```
+
+**4. Upgrade DDPC,** if it's installed.
+
+```bash
+sudo ./ap-tools upgrade ddpc
+# Run the command in ddpc-upgrade-cmd.txt. Then:
+sudo ./ap-tools upgrade ddpc verify
+```
+
+With the API client set, `verify` also waits until the orchestrator offers the new endpoint OS, and lists endpoints still
+on the old one. Upgrade those from the orchestrator's UI; ap-tools doesn't.
+
+**What to know:**
+- **The checks change nothing, and list every problem at once.** Nodes, pods, Helm releases, storage, the portal's
+  database, the API client, the registry login, disk and the backup must all be right before a command is written. Only
+  Dell's list of Kubernetes and Helm versions is checked after the download, because it's inside the bundle.
+- **Host names, cookie domain and registry come from the running cluster,** not from your settings. When you set one that
+  differs, the command stops and shows both.
+- **Users can't use DAP for part of the upgrade.** VMs on DDPC endpoints keep running. On one cluster of three 24 GB
+  nodes, DAP took 85 minutes: 57 for the upload and the images, then 27 with the portal, the orchestrator and the API
+  down. On a single VM it took over two hours, because the images took longer, with about the same time down. DDPC took
+  9 minutes, with DAP up.
+- **If Dell's installer stops partway,** fix the cause and run the same command again. It continues after its last finished
+  step. It can't undo one.
+- **Pods are ready before DAP is.** After a restart it took 18 to 23 minutes until everyone could sign in. `verify` waits.
+  After a reboot, give it 5 minutes first: until then, Kubernetes can still list pods as healthy from before the reboot.
+- **The client's secret shows in the process list** while Dell's DAP installer runs. Use a host where nobody else logs in,
+  or a client you delete afterwards.
+- **Leave out `-registry` for `upgrade ddpc`.** The new pods then use the login DAP already has. With `-registry` they
+  need the secret `distpvtcloud-docker-secret`, which Dell's upgrade doesn't create.
+
+#### Backups before an upgrade
+
+Dell's installer can't undo an upgrade, and a Helm rollback doesn't undo its database changes. `upgrade` looks for a
+complete Velero backup of both DAP namespaces from the last 24 hours. Otherwise it asks whether you have another one.
+
+- **Snapshots of the nodes** are the simplest way back. Shut all nodes down, snapshot them together, then start them.
+  Snapshots of running nodes have broken etcd and Longhorn.
+- **Wait until DAP works again** before you upgrade: `upgrade dap verify` tells you. It can take 20 to 30 minutes.
+- **A plain Velero restore brings DAP back empty.** Follow [Restoring a DAP namespace](#restoring-a-dap-namespace). Only
+  `dell-portal` has been restored in a test, not both namespaces together.
 
 ### Air-Gapped Workflow
 

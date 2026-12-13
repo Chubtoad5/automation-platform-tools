@@ -115,5 +115,11 @@ Walk this tree top-down; most failures match the early branches.
       nothing changes. `repmgr standby switchover` is unavailable because the image has no `ssh`. It is a defect
       in the bundled Postgres/pgpool/Keycloak, not in ap-tools.
 
+21. **`upgrade dap` or `upgrade ddpc` stops at a check** — nothing has been changed yet; each `STOP` line names its fix.
+    *The API client can't log in, or may not upgrade DAP* → it needs the role `Orchestrator Administrator` or
+    `Orchestrator Operational Manager`. Make it in the DAP portal. With only a portal role it logs in, and the orchestrator
+    then refuses it. *A checkpoint was left* → an earlier run of Dell's installer didn't finish. Finish it with its own
+    command before you start another version.
+
 > Note: env-var overrides (`BASE_DOMAIN`, the identity vars, `SKIP_IMAGES_LOADER`, …) are honored on the
 > current `main`. If an override seems ignored, update your checkout rather than editing the script.

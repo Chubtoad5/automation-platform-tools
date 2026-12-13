@@ -19,6 +19,8 @@ Playbook is at [`devin/deploy-dell-ap.devin.md`](devin/deploy-dell-ap.devin.md).
   itself. The optional **Dell Distributed Private Cloud** add-on comes last: `install ddpc-bundle
   [-registry …]` on a verified-healthy DAP, then run `ddpc-install-upgrade-cmd.txt` (same
   stage-then-run model).
+- **Upgrades** use the same model: `upgrade dap`, run its command, `upgrade dap verify`, then the same with `ddpc`. Ask the
+  user for a backup and for an API client with an **orchestrator** admin role first.
 - Exit code 0 is not proof of success — verify nodes, pods, and the portal after install.
 - **Multi-node:** `portal.`/`orchestrator.`/`mtls-*` DNS point at the ingress VIP (`LB_IP`); the cluster
   `-tls-san` name points at the **node IPs** (the VIP is ingress-only, not an API LB). Join via a node IP,

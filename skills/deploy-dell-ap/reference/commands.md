@@ -28,13 +28,16 @@ ap-tools [COMMAND] [OPTIONS]
 | `push` | Pull required images and push them to a registry | `-registry …` |
 | `join server <fqdn> <token>` | Join a control-plane node | (optional `-tls-san`, `-registry`) |
 | `join agent <fqdn> <token>` | Join a worker node | (optional `-registry`) |
+| `upgrade dap` | Check a running DAP, stage the new bundle; emit `dap-upgrade-cmd.txt` | `DAP_CLIENT_ID`, `DAP_CLIENT_SECRET` (a client with an **orchestrator** admin role), a backup |
+| `upgrade ddpc` | The same for the DDPC add-on; emit `ddpc-upgrade-cmd.txt` | DAP upgraded first, a backup |
+| `upgrade dap verify`, `upgrade ddpc verify` | After the command has finished: wait until DAP has settled, then check it | none (the API client adds checks) |
 | `upgrade rke2 <server\|agent\|both> <stable\|version>` | Upgrade cluster nodes | (optional `-registry`) |
 
 ## Options
 - `-tls-san <fqdn-or-ip>` — extra Subject Alternative Name on the API-server cert. Required for
   multi-node. Valid with `install rke2`, `join server`.
 - `-registry <host:port> <user> <pass>` — private registry (FQDN/IP + port, **no** `https://`). Valid
-  with `install rke2`, `install ap-bundle`, `install ddpc-bundle`, `install swfs`, `push`, `join`, `upgrade rke2`.
+  with `install rke2`, `install ap-bundle`, `install ddpc-bundle`, `install swfs`, `push`, `join`, `upgrade rke2`, `upgrade ddpc`.
 
 ## Install order
 (`dns-server` on a separate host, only when the user has no DNS) → `rke2` → (`harbor` and/or `swfs`) → join nodes
@@ -58,7 +61,7 @@ Set inline, e.g. `sudo BASE_DOMAIN=mydomain.lab ./ap-tools install rke2`.
 | `DDPC_REQUIRED_DAP_VERSION` | `2.1.1.3` | Exact DAP orchestrator version the DDPC pre-flight requires (`any` disables the gate). |
 | `DDPC_SKIP_IMAGES_LOADER` | `$SKIP_IMAGES_LOADER` | `true` if the DDPC images are already in the registry. |
 | `DDPC_IMAGE_LOADER_PARALLEL_JOBS` / `DDPC_IMAGE_LOADER_MAX_RETRIES` | `5` / `3` | DDPC image-push parallelism and per-image retries. |
-| `DDPC_INSTALL_TYPE` / `DDPC_INSTALL_TIMEOUT` / `DDPC_LOG_LEVEL` | `KUBERNETES` / `600` / _(empty)_ | Pass-throughs to DDPC's installer (`INSTALL_TYPE`, `INSTALL_TIMEOUT`, env-only `LOG_LEVEL`). |
+| `DDPC_INSTALL_TYPE` / `DDPC_INSTALL_TIMEOUT` / `DDPC_LOG_LEVEL` | `KUBERNETES` / `600` / _(empty)_ | Pass-throughs to DDPC's installer (`INSTALL_TYPE`, `INSTALL_TIMEOUT`, env-only `LOG_LEVEL`). Unset, `upgrade ddpc` uses a timeout of `1800`. |
 | `DDPC_REQUIRED_CPU_HEADROOM` / `DDPC_REQUIRED_MEM_HEADROOM_GB` / `DDPC_REQUIRED_DISK_GB` | `2` / `4` / `30` | DDPC pre-flight gates: **unrequested** cores/GB the cluster must have free, and free disk under `ap-install/`. |
 | `DOWNLOAD_DDPC_BUNDLE` | `false` | `true` to include the DDPC bundle in `offline-prep`. |
 | `ORG_NAME` / `ORG_DESC` | `changeme` | DAP organization identity. |

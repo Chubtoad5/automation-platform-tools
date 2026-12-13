@@ -1,5 +1,31 @@
 # Changelog — automation-platform-tools
 
+## v2.1.0 — 2026-12-13 — `upgrade dap` and `upgrade ddpc`
+
+Spec 33 (chubtoad-automation).
+
+### Added
+- **`upgrade dap` and `upgrade ddpc`** upgrade a running DAP and its DDPC add-on. Like the two install commands they
+  check, stage the bundle and write the command, and you run it. `upgrade dap verify` and `upgrade ddpc verify` then wait
+  until DAP has settled and check it. Tested: DAP 2.1.1.0 → 2.1.1.3 and DDPC 4.3.0.0 → 4.4.0.0; other versions need
+  `UPGRADE_UNTESTED_PATH=true`, and a downgrade is always refused. They don't upgrade DDPC endpoint clusters.
+- **`upgrade dap` needs an API client with an orchestrator admin role.** The role is read before anything is changed. A
+  client that only has a portal role is refused, with the role it needs.
+- Settings: `DAP_CLIENT_ID`, `DAP_CLIENT_SECRET`, `UPGRADE_BACKUP_CONFIRMED`, `UPGRADE_BACKUP_MAX_AGE_HOURS`,
+  `UPGRADE_UNTESTED_PATH`, `UPGRADE_VERIFY_TIMEOUT`, `DAP_UPGRADE_REQUIRED_DISK_GB`.
+
+### Fixed
+- **`install ap-bundle` and `install ddpc-bundle` could give you the old version's command.** With another version's
+  bundle still unpacked in `ap-install/`, they said "already extracted" and kept it. Now they replace it.
+- **`install ddpc-bundle` refused a healthy DAP** when a Job had failed once and then succeeded, because Kubernetes keeps
+  the failed pod listed. Such a pod no longer counts.
+
+- **A bundle that didn't unpack completely was used anyway,** because `unzip`'s error was ignored. Now the run stops.
+
+### Changed
+- `uninstall ap-bundle` and `uninstall ddpc-bundle` also remove what `upgrade` staged.
+- `install ap-bundle` and `install ddpc-bundle` point to `upgrade dap` and `upgrade ddpc` when another version is installed.
+
 ## v2.0.0 — 2026-11-28 — DAP 2.1.1.3 and DDPC 4.4.0.0 on RKE2 1.36
 
 Spec 30 (chubtoad-automation). **Major:** a plain install now builds Kubernetes 1.36 and DAP 2.1.1.3, the DDPC default

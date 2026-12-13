@@ -171,6 +171,13 @@ None of these are required to deploy DAP, and DAP never consumes them at install
   orchestrator's `docker-secret` registry is reused. Prerequisite: DAP verified up. Optional pre-check from the
   skill: `bash scripts/preflight.sh --ddpc --dns orchestrator.<domain>` on the DAP node. Verify afterwards with
   `helm ls -n dell-orchestrator` (`dell-distributed-private-cloud` deployed) and the new pods Running.
+- **`upgrade dap`, then `upgrade ddpc`** — upgrade a running DAP and its DDPC add-on (tested: 2.1.1.0 → 2.1.1.3 and
+  4.3.0.0 → 4.4.0.0). Same stage-then-run model: each checks the platform and writes `dap-upgrade-cmd.txt` or
+  `ddpc-upgrade-cmd.txt`, **you run that command**, then `upgrade dap verify` / `upgrade ddpc verify`. Ask the user for a
+  backup first, and tell them DAP is down for part of it. `upgrade dap` needs `DAP_CLIENT_ID` and `DAP_CLIENT_SECRET`: an
+  API client made in the DAP portal with an **orchestrator** role (`Orchestrator Administrator` or `Orchestrator
+  Operational Manager`), not only a portal one. Never set `UPGRADE_BACKUP_CONFIRMED` or `UPGRADE_UNTESTED_PATH` without
+  asking. It doesn't upgrade DDPC endpoint clusters. Details: README, "Upgrading DAP and DDPC".
 - **`install swfs`** — a single-node SeaweedFS instance (S3 / Filer, optional SMB/NFS) for **artifact
   storage**, e.g. day-2 blueprint artifacts. Standalone — DAP does not depend on it. Can run on this host
   or a separate one.

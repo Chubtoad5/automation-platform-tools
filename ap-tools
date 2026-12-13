@@ -1229,8 +1229,14 @@ write_command_file () {
   # write_command_file <file> - stdin to a root-only file; stdout gets it with secrets masked (AP-11)
   rm -f "$1"
   ( umask 077; cat > "$1" )
-  mask_secret "$(cat "$1")"
-  echo "  (With its secrets, this is in $1, which only root can read. Delete that file when the upgrade is done.)"
+  local masked
+  masked=$(mask_secret "$(cat "$1")")
+  echo "$masked"
+  if [[ "$masked" == "$(cat "$1")" ]]; then
+    echo "  (This is also in $1. It holds no secrets.)"
+  else
+    echo "  (With its secrets, this is in $1, which only root can read. Delete that file when the upgrade is done.)"
+  fi
 }
 
 run_upgrade_dap () {
@@ -1379,7 +1385,7 @@ Upgrade of Dell Automation Platform $UP_DAP_VERSION to $3.
 
 Before you run it:
   - Run it inside tmux or screen: a lost SSH session would cut it off. On a three-node cluster it took 85 minutes:
-    57 for the upload and the images, 7 for the portal, 20 for the orchestrator.
+    57 for the upload and the images, 7 for the portal, 20 for the orchestrator. A single VM took over two hours.
   - Users lose the portal, the orchestrator and the API during the last two. VMs on DDPC endpoints keep running.
   - While it runs, the API client's secret shows in this host's process list, because Dell's installer only takes it as
     an argument. Don't run it on a host where others can log in, or use a client made for this and delete it afterwards.

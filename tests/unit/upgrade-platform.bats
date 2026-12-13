@@ -387,6 +387,7 @@ ready_ddpc() {
 @test "upgrade ddpc: the command has no registry login and a 30-minute timeout" {
   ready_ddpc
   run run_upgrade_ddpc < /dev/null; [ "$status" -eq 0 ]
+  [[ "$output" == *"It holds no secrets"* ]]
   local f="$base_dir/ddpc-upgrade-cmd.txt"
   grep -qF "IMAGE_REG_URL='registry.example.com:443/dell-automation'" "$f"; grep -qF "INSTALL_TIMEOUT='1800'" "$f"
   run grep -E 'IMAGE_REG_(USERNAME|PASSWORD)|CLIENT_' "$f"; [ "$status" -ne 0 ]

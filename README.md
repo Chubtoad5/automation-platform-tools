@@ -969,7 +969,8 @@ on the old one. Upgrade those from the orchestrator's UI; ap-tools doesn't.
   differs, the command stops and shows both.
 - **Users can't use DAP for part of the upgrade.** VMs on DDPC endpoints keep running. On one cluster of three 24 GB
   nodes, DAP took 85 minutes: 57 for the upload and the images, then 27 with the portal, the orchestrator and the API
-  down. DDPC took 9 minutes, with DAP up.
+  down. On a single VM it took over two hours, because the images took longer, with about the same time down. DDPC took
+  9 minutes, with DAP up.
 - **If Dell's installer stops partway,** fix the cause and run the same command again. It continues after its last finished
   step. It can't undo one.
 - **Pods are ready before DAP is.** After a restart it took 18 to 23 minutes until everyone could sign in. `verify` waits.

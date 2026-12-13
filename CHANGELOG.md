@@ -1,5 +1,37 @@
 # Changelog — automation-platform-tools
 
+## v2.2.0 — 2026-12-13 — SeaweedFS 4.54, and no Docker restart
+
+Spec 34 (chubtoad-automation).
+
+### Changed
+- **SeaweedFS installer v1.5.0 and images-pull-push v1.2.2.** SeaweedFS's shared folder no longer goes down when a
+  registry's certificate changes. An existing SeaweedFS host moves from 4.30 to 4.54 the next time you run `install swfs`
+  on it: its containers are recreated, so S3, SMB and NFS are down for a short time, and the data stays.
+  `SWFS_IMAGE=chrislusf/seaweedfs:4.30` goes back.
+- **`uninstall rke2` now deletes Longhorn's data on the host,** as its warning always said. It used to stay in
+  `/var/lib/longhorn`. The warning names the folder and its size. In a custom `PVC_DATA` only Longhorn's own entries go.
+  `KEEP_LONGHORN_DATA=true` keeps the data. **Scripts that set `AP_ASSUME_YES=true` delete it too.**
+- **No sample file by default.** `install swfs` and `offline-prep` downloaded a 685 MB Ubuntu image for the share, and
+  both failed when that site was down. Files you list in `ARTIFACTS_TO_DOWNLOAD` are still downloaded.
+
+### Fixed
+- **`install ap-bundle` and `install ddpc-bundle -registry` restarted Docker** when the registry's certificate was new or
+  had changed, which stopped every container on the host, Harbor and SeaweedFS included. They no longer do.
+- **The README's quick start gave a Harbor password that doesn't work** (`Harbor12345`; ap-tools sets `changeme` or your
+  `SWFS_HARBOR_PASS`). Its commands now set one. `install ap-bundle` also tries the registry login before the 16 GB
+  download, and stops if it's refused.
+- **`ap-offline.tar.gz` could hold SeaweedFS's admin password and S3 keys,** in the log of an `install swfs` run from the
+  same folder before `offline-prep`. The logs are left out now. Check a bundle you already have with
+  `tar tzf ap-offline.tar.gz | grep 'seaweedfs-.*log'`. If that lists a file, change that SeaweedFS's password and keys.
+- **Air-gapped, `install velero`, `install monitoring` and `upgrade rke2` didn't unpack the bundle's RKE2 files.** In a new
+  folder they tried to go online; in an old one they used the previous bundle's files.
+- **Settings in `inputs.env` that did nothing:** `ROTATE_CA`, `HARBOR_ALLOW_DOWNGRADE`, `HARBOR_DB_PASSWORD`,
+  `HARBOR_FORCE_ONLINE` and `HARBOR_FORCE_REDEPLOY` for `install harbor`, and `HARBOR_VERSION`, `SWFS_IMAGE` and
+  `CADDY_IMAGE` for `offline-prep`, which bundled the default versions.
+- **One failed download ended `install rke2` or `offline-prep`.** Charts and tools are now tried three times. Pods that
+  become ready in the last seconds of the five-minute check count as ready.
+
 ## v2.1.0 — 2026-12-13 — `upgrade dap` and `upgrade ddpc`
 
 Spec 33 (chubtoad-automation).

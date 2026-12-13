@@ -73,7 +73,7 @@ install_rke2_with_stubs() {
   fake "$WORKING_DIR/ap-utilities/harbor/install_harbor.sh"
   run_install_harbor
   sent 'INSTALL_PACKAGES_REF=v1.1.3'
-  sent 'IMAGE_PULL_PUSH_REF=v1.2.0'
+  sent 'IMAGE_PULL_PUSH_REF=v1.2.2'
 }
 @test "spec 13: every default sub-tool pin is a release tag" {
   pins=$(grep -E '^(RKE2|HARBOR|SWFS|DNS)_INSTALLER_REF=|^(IMAGE_PULL_PUSH|INSTALL_PACKAGES)_REF=' "$BATS_TEST_DIRNAME/../../ap-tools")
@@ -97,4 +97,35 @@ install_rke2_with_stubs() {
   [ "$(grep -c '^LICENSE_OFFER_CONTACT=Ops <ops@example.invalid>$' "$STUB_LOG")" -eq 4 ]
   sent 'ARGS save'
   sent 'ARGS -f ap-addon-images.txt save'
+}
+@test "spec 34, F7: Harbor's own settings from inputs.env are passed on when set, and only then" {
+  # inputs.env sets them without exporting them, as here
+  unset ROTATE_CA HARBOR_ALLOW_DOWNGRADE HARBOR_DB_PASSWORD HARBOR_FORCE_ONLINE HARBOR_FORCE_REDEPLOY
+  fake "$WORKING_DIR/ap-utilities/harbor/install_harbor.sh"
+  run_install_harbor
+  ! grep -qE '^(ROTATE_CA|HARBOR_ALLOW_DOWNGRADE|HARBOR_DB_PASSWORD|HARBOR_FORCE_)' "$STUB_LOG" || false
+  ROTATE_CA=true HARBOR_ALLOW_DOWNGRADE=true HARBOR_DB_PASSWORD='db pa$$' HARBOR_FORCE_ONLINE=true HARBOR_FORCE_REDEPLOY=true
+  run_install_harbor
+  sent 'ROTATE_CA=true'
+  sent 'HARBOR_ALLOW_DOWNGRADE=true'
+  sent 'HARBOR_DB_PASSWORD=db pa$$'
+  sent 'HARBOR_FORCE_ONLINE=true'
+  sent 'HARBOR_FORCE_REDEPLOY=true'
+  ! env | grep -q '^HARBOR_DB_PASSWORD=' || false
+}
+@test "spec 34, F7: offline-prep bundles the Harbor, SeaweedFS and Caddy versions that were set" {
+  fake "$WORKING_DIR/ap-utilities/swfs/install-seaweedfs"
+  fake "$WORKING_DIR/ap-utilities/harbor/install_harbor.sh"
+  HARBOR_VERSION=2.14.2 SWFS_IMAGE=chrislusf/seaweedfs:4.30 CADDY_IMAGE=caddy:2.10.2
+  download_swfs
+  sent 'SWFS_IMAGE=chrislusf/seaweedfs:4.30'
+  sent 'CADDY_IMAGE=caddy:2.10.2'
+  : > "$STUB_LOG"
+  download_harbor
+  sent 'HARBOR_VERSION=2.14.2'
+}
+@test "spec 34, F8: no sample file is downloaded by default" {
+  unset ARTIFACTS_TO_DOWNLOAD
+  load_script ap-tools
+  [ -z "$ARTIFACTS_TO_DOWNLOAD" ]
 }

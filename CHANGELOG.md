@@ -1,6 +1,6 @@
 # Changelog — automation-platform-tools
 
-## v2.1.0 — unreleased — `upgrade dap` and `upgrade ddpc`
+## v2.1.0 — 2026-12-13 — `upgrade dap` and `upgrade ddpc`
 
 Spec 33 (chubtoad-automation).
 

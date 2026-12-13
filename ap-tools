@@ -2483,7 +2483,7 @@ unzip_dell () {
   # unzip_dell <zip> <dir> - a zip that doesn't unpack completely ends the run and takes the folder with it. Otherwise the
   # half-unpacked tree would be marked as complete and used on every later run. unzip's 1 is only a warning.
   local rc=0 free
-  unzip -o "$1" -d "$2" > /dev/null 2>&1 || rc=$?
+  unzip -o "$1" -d "$2" < /dev/null > /dev/null 2>&1 || rc=$?   # on a full disk, unzip asks whether to go on
   [[ $rc -gt 1 ]] || return 0
   free=$(df -h --output=avail "$2" 2>/dev/null | tail -n 1 | xargs || true)   # before the folder, and the space it took, goes
   rm -rf "${2:?}"

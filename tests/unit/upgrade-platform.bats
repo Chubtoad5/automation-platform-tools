@@ -500,6 +500,12 @@ cli() { run env -u PORTAL_FQDN "$BATS_TEST_DIRNAME/../../ap-tools" "$@"; }
   run extract_dell_bundle "$WORKING_DIR/DAP_2.1.1.3.zip" "$WORKING_DIR/bundle" DAP
   [ "$status" -eq 0 ]; [ -f "$WORKING_DIR/bundle/$BUNDLE_MARKER" ]
 }
+@test "unzip's question on a full disk is answered, so the run doesn't wait for a key nobody knows to press" {
+  echo zip > "$WORKING_DIR/DAP_2.1.1.3.zip"
+  stub unzip 'if read -r x; then echo asked > "$FX/asked"; fi; exit 50'
+  run extract_dell_bundle "$WORKING_DIR/DAP_2.1.1.3.zip" "$WORKING_DIR/bundle" DAP <<< y
+  [ "$status" -eq 1 ]; [ ! -e "$FX/asked" ]
+}
 @test "a Velero backup without the volumes or with resources left out doesn't count" {
   local now extra; now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   backup() { jq -nc --arg t "$now" --argjson e "$1" '{items: [{metadata: {name: "nightly"}, status: {phase: "Completed", completionTimestamp: $t}, spec: ({includedNamespaces: ["*"]} + $e)}]}' > "$FX/backups.json"; }

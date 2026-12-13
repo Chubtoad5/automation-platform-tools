@@ -484,6 +484,8 @@ cli() { run env -u PORTAL_FQDN "$BATS_TEST_DIRNAME/../../ap-tools" "$@"; }
 }
 @test "a registry this host's Docker doesn't trust stops both upgrades, until its CA is in certs.d" {
   api '["Orchestrator Administrator"]'; DOCKER_CERTS_DIR="$FX/certs.d"; UP_CA_FILE="$FX/ca.pem"; : > "$UP_CA_FILE"; touch "$FX/host-no-ca"
+  (SKIP_IMAGES_LOADER=true; upgrade_check_dap_registry > /dev/null; [ "$UPGRADE_STOPS" -eq 0 ])
+  (DDPC_SKIP_IMAGES_LOADER=true; upgrade_check_ddpc_registry registry.example.com:443/dell-automation > /dev/null; [ "$UPGRADE_STOPS" -eq 0 ])
   upgrade_check_dap_registry > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]; grep -q "Docker doesn't trust" "$FX/out"; grep -q 'certs.d/registry.example.com:443/ca.crt' "$FX/out"
   UPGRADE_STOPS=0; upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"; [ "$UPGRADE_STOPS" -eq 1 ]
   mkdir -p "$DOCKER_CERTS_DIR/registry.example.com:443"; echo ca > "$DOCKER_CERTS_DIR/registry.example.com:443/ca.crt"
@@ -524,5 +526,6 @@ cli() { run env -u PORTAL_FQDN "$BATS_TEST_DIRNAME/../../ap-tools" "$@"; }
   upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"; [ "$(grep -c 'pull secret' "$FX/out")" -eq 1 ]
   secret_json distpvtcloud-docker-secret '{"auths": {"old.example.com/dell": {"username": "u", "password": "p"}}}'
   upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"
-  [ "$UPGRADE_STOPS" -eq 1 ]; grep -q 'distpvtcloud-docker-secret is for old.example.com/dell' "$FX/out"
+  [ "$UPGRADE_STOPS" -eq 1 ]; grep -q 'distpvtcloud-docker-secret is for old.example.com/dell' "$FX/out"; grep -q 'docker-secret is then used' "$FX/out"
+  UPGRADE_STOPS=0; DDPC_SKIP_IMAGES_LOADER=true upgrade_check_ddpc_registry registry.example.com:443/dell-automation > "$FX/out"; [ "$UPGRADE_STOPS" -eq 0 ]
 }

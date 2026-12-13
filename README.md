@@ -917,7 +917,7 @@ ingress (this becomes DDPC's `DAPO_HOST`); the registry answers on `/v2/` (crede
 `DDPC_REQUIRED_MEM_HEADROOM_GB` **unrequested** capacity and `DDPC_REQUIRED_DISK_GB` free under
 `ap-install/`; NTP is synchronised. An already-deployed DDPC release is reported, not refused — the
 generated command is a safe re-run (Dell's installer skips a same-version install and retries a failed one).
-For a newer bundle, use [`upgrade ddpc`](#upgrading-dap-and-ddpc) instead, and `install ddpc-bundle` itself re-runs without re-downloading,
+For a newer bundle, use [`upgrade ddpc`](#upgrading-dap-and-ddpc) instead. `install ddpc-bundle` itself re-runs without re-downloading,
 re-extracting or restarting docker.
 
 Everything DDPC deploys lands in the orchestrator namespace (10 single-replica services, no PVCs) and its

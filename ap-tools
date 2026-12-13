@@ -1403,7 +1403,7 @@ upgrade_check_dap_registry () {
   IFS=$'\t' read -r url user pass <<< "$sec"
   # @tsv writes a backslash as \\
   upgrade_check_registry_secret "DAP's own login (eo-registry-secret)" "$url" "${user//\\\\/\\}" "${pass//\\\\/\\}"
-  upgrade_check_host_registry "$url"
+  [[ "${SKIP_IMAGES_LOADER,,}" == "true" ]] || upgrade_check_host_registry "$url"
 }
 
 write_dap_upgrade_command () {
@@ -1526,12 +1526,12 @@ upgrade_check_ddpc_registry () {
   else
     # The pods pull with the first. Dell's installer logs in with the second to push the images, when it's there.
     names="docker-secret distpvtcloud-docker-secret"
-    [[ -n "$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret distpvtcloud-docker-secret -o name 2>/dev/null || true)" ]] || names=docker-secret
+    [[ "${DDPC_SKIP_IMAGES_LOADER,,}" != "true" && -n "$(kubectl -n "$ORCHESTRATOR_NAMESPACE" get secret distpvtcloud-docker-secret -o name 2>/dev/null || true)" ]] || names=docker-secret
   fi
   for name in $names; do
     upgrade_check_pull_secret "$name" "$repo"
   done
-  upgrade_check_host_registry "$repo"
+  [[ "${DDPC_SKIP_IMAGES_LOADER,,}" == "true" ]] || upgrade_check_host_registry "$repo"
 }
 
 upgrade_check_pull_secret () {
@@ -1550,8 +1550,13 @@ upgrade_check_pull_secret () {
   IFS=$'\t' read -r url user pass <<< "$auth"
   url="${url#*//}"; url="${url%/}"
   if [[ "$repo" != "$url" && "$repo" != "$url"/* ]]; then
-    upgrade_stop "the DDPC add-on's images are in $repo, but $name is for $url." \
-      "The new pods couldn't pull them. Pass -registry with the login for $repo."
+    if [[ "$name" == "distpvtcloud-docker-secret" && $REGISTRY_MODE != "1" ]]; then
+      upgrade_stop "the DDPC add-on's images are in $repo, but $name is for $url." \
+        "Dell's installer logs in with that secret and would stop. Correct it, or delete it if nothing uses it; docker-secret is then used."
+    else
+      upgrade_stop "the DDPC add-on's images are in $repo, but $name is for $url." \
+        "The new pods couldn't pull them. Pass -registry with the login for $repo."
+    fi
     return 0
   fi
   upgrade_check_registry_secret "the pull secret $name" "$repo" "${user//\\\\/\\}" "${pass//\\\\/\\}"
@@ -2477,12 +2482,14 @@ resolve_reg_cert_path () {
 unzip_dell () {
   # unzip_dell <zip> <dir> - a zip that doesn't unpack completely ends the run and takes the folder with it. Otherwise the
   # half-unpacked tree would be marked as complete and used on every later run. unzip's 1 is only a warning.
-  local rc=0
+  local rc=0 free
   unzip -o "$1" -d "$2" > /dev/null 2>&1 || rc=$?
   [[ $rc -gt 1 ]] || return 0
+  free=$(df -h --output=avail "$2" 2>/dev/null | tail -n 1 | xargs || true)   # before the folder, and the space it took, goes
   rm -rf "${2:?}"
   echo "Error: $(basename "$1") didn't unpack completely (unzip exit code $rc). The disk may be full, or the zip damaged."
-  echo "  Free now: $(df -h --output=avail "$(dirname "$2")" 2>/dev/null | tail -n 1 | xargs) under $(dirname "$2"). If that's enough, delete the zip in $WORKING_DIR and run this again."
+  echo "  Free when it stopped: ${free:-unknown}. If that's close to nothing, free some space and run this again."
+  echo "  Otherwise test the zip with: unzip -tq <zip in $WORKING_DIR>. Only if it's damaged, delete it and run this again."
   exit 1
 }
 
@@ -4634,11 +4641,20 @@ runtime_outputs () {
     rm -f $base_dir/ap-install-upgrade-cmd.txt
     touch $base_dir/ap-install-upgrade-cmd.txt
     chmod 600 $base_dir/ap-install-upgrade-cmd.txt
+    local dap_now dap_bundle dap_note=""
+    UPGRADE_HELM=$(ddpc_helm_bin)
+    dap_now=$(helm_release_info native-edge-orchestrator "$ORCHESTRATOR_NAMESPACE")
+    dap_now=$(norm_version "${dap_now#* }")
+    dap_bundle=$(dell_bundle_version "$WORKING_DIR/bundle")
+    [[ -z "$dap_now" || -z "$dap_bundle" || "$dap_now" == "$dap_bundle" ]] || dap_note="
+WARNING: DAP $dap_now is installed, and this bundle is $dap_bundle. To upgrade it, don't run the command below. Use
+  sudo ./$SCRIPT_NAME upgrade dap
+"
     cat << EOF > $base_dir/ap-install-upgrade-cmd.txt
 
 ### BUNDLE PREP FLOW COMPLETED ###
 ###      PRINTING OUTPUTS      ###
-
+$dap_note
 Dell Automation Platform is ready for installation
 $ntp_message
 Next steps:
@@ -4669,16 +4685,6 @@ EOF
     state_set AP_CMD_FILE "$base_dir/ap-install-upgrade-cmd.txt"
     mask_secret "$(cat $base_dir/ap-install-upgrade-cmd.txt)"
     echo "  (The unmasked command block, including the registry password, is in $base_dir/ap-install-upgrade-cmd.txt - mode 0600.)"
-    local dap_now dap_bundle
-    UPGRADE_HELM=$(ddpc_helm_bin)
-    dap_now=$(helm_release_info native-edge-orchestrator "$ORCHESTRATOR_NAMESPACE")
-    dap_now=$(norm_version "${dap_now#* }")
-    dap_bundle=$(dell_bundle_version "$WORKING_DIR/bundle")
-    if [[ -n "$dap_now" && -n "$dap_bundle" && "$dap_now" != "$dap_bundle" ]]; then
-      echo ""
-      echo "WARNING: DAP $dap_now is installed, and this bundle is $dap_bundle. To upgrade it, don't run the command above. Use"
-      echo "  sudo ./$SCRIPT_NAME upgrade dap"
-    fi
   fi
   if [[ $INSTALL_TYPE == "ddpc-bundle" ]]; then
     # Same secret hygiene as ap-bundle (AP-11): 0600 file, masked stdout.

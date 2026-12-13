@@ -93,15 +93,18 @@ chmod +x ap-tools
 #    generated service FQDNs match the DNS records you created in Step 2)
 sudo BASE_DOMAIN=mydomain.lab ./ap-tools install rke2
 
-# b) ONLY if you need a registry — install Harbor on this host (admin / Harbor12345 by default)
+# b) ONLY if you need a registry — install Harbor on this host. Choose its admin password here (without
+#    SWFS_HARBOR_PASS it's 'changeme') and give the same one to -registry in step c.
 #    NOTE: if you would rather the registy live on a separate host, clone this repo to a separate host and install harbor there, then continue to step c. 
-sudo BASE_DOMAIN=mydomain.lab ./ap-tools install harbor
+sudo BASE_DOMAIN=mydomain.lab SWFS_HARBOR_PASS='My-Registry-Pass1' ./ap-tools install harbor
 
 # c) Stage the DAP bundle. Required: -registry <host:port> <user> <pass>. Recommended: BASE_DOMAIN
 #    plus your admin identity. (If you ran step 4b, the registry is registry.<hostname>.<domain>:8443.)
 sudo BASE_DOMAIN=mydomain.lab ORG_NAME="My Org" EMAIL=admin@mydomain.lab \
-  ./ap-tools install ap-bundle -registry registry.myhost.mydomain.lab:8443 admin 'Harbor12345'
+  ./ap-tools install ap-bundle -registry registry.myhost.mydomain.lab:8443 admin 'My-Registry-Pass1'
 ```
+
+> `install ap-bundle` tries the `-registry` login before it downloads the bundle, and stops if the registry refuses it.
 
 > **Important:** `install ap-bundle` **does not deploy DAP**. It downloads and stages the bundle, then
 > writes a ready-to-run command to `ap-install-upgrade-cmd.txt`. Open that file and run the
@@ -122,7 +125,7 @@ DAP is up and healthy:
 ```bash
 # Stages the DDPC bundle: pre-checks the cluster, the DAP version, the registry and the free headroom,
 # downloads + extracts the bundle, and writes a ready-to-run command to ddpc-install-upgrade-cmd.txt.
-sudo BASE_DOMAIN=mydomain.lab ./ap-tools install ddpc-bundle -registry registry.myhost.mydomain.lab:8443 admin 'Harbor12345'
+sudo BASE_DOMAIN=mydomain.lab ./ap-tools install ddpc-bundle -registry registry.myhost.mydomain.lab:8443 admin 'My-Registry-Pass1'
 ```
 
 Then run the `install-upgrade.sh` command from `ddpc-install-upgrade-cmd.txt`. `-registry` is optional
@@ -334,7 +337,7 @@ own state files for the same purpose.
 
 | Component | Behavior |
 |:----------|:---------|
-| `rke2` | **Destructive.** Delegates to `rke2_installer.sh uninstall` (tears down the node; on the last server this destroys ALL Longhorn PVs, i.e. all of DAP's data), then reverts ap-tools' own host changes per the state file. |
+| `rke2` | **Destructive.** Delegates to `rke2_installer.sh uninstall` (tears down the node; on the last server this destroys ALL Longhorn PVs, i.e. all of DAP's data), deletes Longhorn's data on this host (`/var/lib/longhorn`; in a custom `PVC_DATA` only Longhorn's own entries, never the folder or anything else in it), then reverts ap-tools' own host changes per the state file. |
 | `harbor` | **Destructive.** Delegates to `install_harbor.sh uninstall-harbor`. Only explicitly-set env values are forwarded so Harbor's own recorded `.install-env` stays authoritative. `PURGE_DATA=true` passes through. |
 | `swfs` | **Destructive.** Delegates to `install-seaweedfs uninstall` (its recorded install state governs SMB/NFS/user cleanup). `SWFS_REMOVE_IMAGES=true` passes through. |
 | `dns-server` | **Destructive.** Delegates to `technitium_dns_installer.sh uninstall`: stops and removes the DNS server and restores this host's resolver from the installer's own recorded state. Zone/config data in `/etc/dns` is kept unless `PURGE_DATA=true`; the .NET runtime stays unless `DNS_REMOVE_DOTNET=true`. Only explicitly-set values are forwarded. Hosts that resolve through this server lose name resolution. **Reinstalling after a keep-data uninstall:** the preserved `/etc/dns` still holds the admin password, so the next `install dns-server` must use the same `DNS_ADMIN_PASSWORD` (or pass the old one as `DNS_ADMIN_CURRENT_PASSWORD`); `PURGE_DATA=true` resets to factory. |
@@ -490,6 +493,7 @@ to the problem, and the rest fell back to the defaults, `changeme` among them.
 | `HOST_FQDN` | `$(hostname).$BASE_DOMAIN` (a hostname that is already an FQDN is used as-is) | Base FQDN the portal/orchestrator/`mtls-*`, registry and SeaweedFS names derive from (see [Naming Conventions](#naming-conventions)). **Multi-node: set this to the cluster name on `install ap-bundle`** so those FQDNs match the DNS pointing at the ingress VIP (otherwise the pre-flight checks `portal.<hostname>` and aborts). |
 | `SWFS_HARBOR_USER` | `admin` | Shared username for Harbor and SeaweedFS basic auth. On Harbor, another name becomes a second system administrator, because Harbor can't rename `admin`. That needs a `SWFS_HARBOR_PASS` stronger than the default: 8 or more characters, with a lowercase letter, an uppercase letter and a number. |
 | `SWFS_HARBOR_PASS` | `changeme` | Shared password for Harbor and SeaweedFS basic auth. Any 8 to 128 printable characters work as typed, spaces and every symbol included (spec 21). Control characters are refused. Harbor sets one its own setup files can't carry (a `$` before a letter, `_`, `{` or `$`; a `#` after a space; a space at either end; a leading quote) through its API, which needs a lowercase letter, an uppercase letter and a digit: any complex password has them. In `inputs.env`, write it as `SWFS_HARBOR_PASS=${SWFS_HARBOR_PASS:-'value'}`. |
+| `KEEP_LONGHORN_DATA` | `false` | `uninstall rke2` deletes Longhorn's data on this host. The warning names the folder and its size. `true` keeps it. |
 | `AP_ASSUME_YES` | `false` | Set `true` to skip the typed `yes-destroy` confirmation on destructive `uninstall` commands (for automation). |
 
 ### Dell Automation Platform
@@ -596,6 +600,7 @@ metadata:
 |:---------|:--------|:------------|
 | `HARBOR_VERSION` | `2.15.0` | Harbor release version. |
 | `HARBOR_PORT` | `8443` | HTTPS port for Harbor. |
+| `ROTATE_CA`, `HARBOR_ALLOW_DOWNGRADE`, `HARBOR_DB_PASSWORD`, `HARBOR_FORCE_ONLINE`, `HARBOR_FORCE_REDEPLOY` | _(unset)_ | Passed to `install_harbor.sh` when you set them, on the command line or in `inputs.env`. Harbor's own messages say when you need one. Take `ROTATE_CA` out of `inputs.env` again afterwards: each `install harbor` makes a new CA with it. |
 | `COUNTRY` | `US` | Certificate subject: country code. |
 | `STATE` | `MA` | Certificate subject: state. |
 | `LOCATION` | `EDGE` | Certificate subject: locality. |
@@ -625,7 +630,7 @@ metadata:
 | `S3_BUCKET` | `velero` | Default S3 bucket created at startup. |
 | `EXTRA_BUCKETS` | `""` | Space-separated list of additional S3 buckets to pre-create on the SeaweedFS host (forwarded to `install-seaweedfs`). Useful for per-cluster Velero buckets. |
 | `DEFAULT_FILER_DIR_NAME` | `artifacts` | Default Filer directory name. |
-| `ARTIFACTS_TO_DOWNLOAD` | *(URLs in script)* | Space-separated URLs of artifacts downloaded into the Filer directory. |
+| `ARTIFACTS_TO_DOWNLOAD` | `""` | Space-separated URLs of files to put in the Filer directory, on `install swfs` and in the `offline-prep` bundle. A download that fails stops the run. |
 | `ENABLE_MONITORING` | `true` | Expose Prometheus metrics from the SeaweedFS instance. |
 | `MON_CLUSTER_NAME` | `edge-lab` | Cluster label applied to SeaweedFS metrics. |
 
@@ -713,9 +718,9 @@ reaches `ap-tools` users only with a new `ap-tools` release. `./ap-tools version
 |:---------|:--------|:---------|
 | `RKE2_INSTALLER_REF` | `v2.1.0` | `rke2_installer.sh` |
 | `HARBOR_INSTALLER_REF` | `v1.5.0` | `install_harbor.sh` |
-| `SWFS_INSTALLER_REF` | `v1.4.0` | `install-seaweedfs` |
+| `SWFS_INSTALLER_REF` | `v1.5.0` | `install-seaweedfs` |
 | `DNS_INSTALLER_REF` | `v1.3.0` | `technitium_dns_installer.sh` |
-| `IMAGE_PULL_PUSH_REF` | `v1.2.0` | `image_pull_push.sh` |
+| `IMAGE_PULL_PUSH_REF` | `v1.2.2` | `image_pull_push.sh` |
 | `INSTALL_PACKAGES_REF` | `v1.1.3` | `install_packages.sh` |
 
 - **Each takes a tag, a branch or a commit.** `rke2_feature_branch`, `harbor_feature_branch`, `swfs_feature_branch`
@@ -1130,10 +1135,8 @@ sudo mkdir -p /etc/docker/certs.d/<REGISTRY_COMMON_NAME>:<PORT>
 sudo cp ca.crt /etc/docker/certs.d/<REGISTRY_COMMON_NAME>:<PORT>/
 ```
 
-Restart any dependant services
+Docker needs no restart: it reads `/etc/docker/certs.d` at each connection. Restart RKE2 if it uses the registry:
 ```bash
-# Docker
-sudo systemctl restart docker
 # RKE2 Server
 sudo systemctl restart rke2-server.service
 # RKE2 Agent

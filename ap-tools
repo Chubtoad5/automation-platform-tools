@@ -1,5 +1,5 @@
 #!/bin/bash
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 
 # --- OPTIONAL INPUTS FILE (inputs.env) --- #
 # If an inputs file exists it is sourced BEFORE the defaults below. The file itself
@@ -81,6 +81,7 @@ svc_fqdn () {
 }
 SWFS_HARBOR_USER="${SWFS_HARBOR_USER:-admin}"          # Username for Harbor and SeaweedFS basic auth
 SWFS_HARBOR_PASS="${SWFS_HARBOR_PASS:-changeme}"       # Password for Harbor and SeaweedFS basic auth
+KEEP_LONGHORN_DATA="${KEEP_LONGHORN_DATA:-false}"      # true = 'uninstall rke2' leaves Longhorn's data on this host
 AP_ASSUME_YES="${AP_ASSUME_YES:-false}"                # true = skip the typed 'yes-destroy' confirmation on destructive 'uninstall' commands (for automation)
 
 # Dell Automation Platform Variables
@@ -166,7 +167,7 @@ SWFS_S3_PORT="${SWFS_S3_PORT:-8333}"
 S3_BUCKET=${S3_BUCKET:-"velero"}
 EXTRA_BUCKETS=${EXTRA_BUCKETS:-""}             # Space-separated extra S3 buckets to pre-create on SWFS (e.g. per-cluster Velero buckets)
 DEFAULT_FILER_DIR_NAME="${DEFAULT_FILER_DIR_NAME:-artifacts}"
-ARTIFACTS_TO_DOWNLOAD="${ARTIFACTS_TO_DOWNLOAD:-https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img}"
+ARTIFACTS_TO_DOWNLOAD="${ARTIFACTS_TO_DOWNLOAD:-}"   # Space-separated URLs put in the share; a failed download stops the install
 ENABLE_MONITORING="${ENABLE_MONITORING:-true}"
 MON_CLUSTER_NAME=${MON_CLUSTER_NAME:-"edge-lab"}
 
@@ -377,9 +378,9 @@ kb_000216838_file="https://supportkb.dell.com/attachment/ka0Do000000iqQzIAI/logs
 # again on every online run. Air-gapped, the copies in ap-offline.tar.gz are used and nothing is fetched.
 RKE2_INSTALLER_REF="${RKE2_INSTALLER_REF:-${rke2_feature_branch:-v2.1.0}}"
 HARBOR_INSTALLER_REF="${HARBOR_INSTALLER_REF:-${harbor_feature_branch:-v1.5.0}}"
-SWFS_INSTALLER_REF="${SWFS_INSTALLER_REF:-${swfs_feature_branch:-v1.4.0}}"
+SWFS_INSTALLER_REF="${SWFS_INSTALLER_REF:-${swfs_feature_branch:-v1.5.0}}"
 DNS_INSTALLER_REF="${DNS_INSTALLER_REF:-${dns_feature_branch:-v1.3.0}}"
-IMAGE_PULL_PUSH_REF="${IMAGE_PULL_PUSH_REF:-v1.2.0}"
+IMAGE_PULL_PUSH_REF="${IMAGE_PULL_PUSH_REF:-v1.2.2}"
 INSTALL_PACKAGES_REF="${INSTALL_PACKAGES_REF:-v1.1.3}"
 # Every installer ap-tools runs reads these two, so one set of pins covers the whole chain
 export IMAGE_PULL_PUSH_REF INSTALL_PACKAGES_REF
@@ -416,6 +417,7 @@ Commands:
                  Destructive targets (rke2, harbor, swfs, dns-server) require typing 'yes-destroy' to confirm;
                  set AP_ASSUME_YES=true to skip the prompt in automation.
     [rke2]       Tears down this cluster node via rke2_installer.sh uninstall. DESTROYS Longhorn PVs.
+                 Deletes Longhorn's data on this host too; set KEEP_LONGHORN_DATA=true to keep it.
     [ap-bundle]  Removes the DAP staging: bundle tree, ap-install-upgrade-cmd.txt, registry CA trust and
                  docker certs.d entry. Does NOT uninstall DAP itself (DAP lives in the cluster - remove it
                  with 'uninstall rke2' or Dell's own procedure). Does NOT remove docker.
@@ -698,8 +700,8 @@ run_install_join_push () {
     fi
     echo "  Running Kubernetes install in air-gapped mode"
     resolve_rke2_version_arg
+    unpack_rke2_bundle
     cd $WORKING_DIR/rke2
-    tar xzf rke2-save.tar.gz
     RKE2_VERSION=$RKE2_VERSION_ARG CNI_TYPE=$CNI_TYPE ENABLE_CIS=$ENABLE_CIS CLUSTER_CIDR=$CLUSTER_CIDR \
     SERVICE_CIDR=$SERVICE_CIDR MAX_PODS=$MAX_PODS INSTALL_INGRESS=$INSTALL_INGRESS INSTALL_SERVICELB=$INSTALL_SERVICELB \
     INSTALL_LOCAL_PATH_PROVISIONER=$INSTALL_LOCAL_PATH_PROVISIONER LOCAL_PATH_PROVISIONER_VERSION=$LOCAL_PATH_PROVISIONER_VERSION \
@@ -729,6 +731,7 @@ run_install_join_push () {
   if [[ $INSTALL_MODE -eq 1 || $JOIN_MODE -eq 1 ]]; then
     # AP-5: longhorn packages are installed above; make iscsid survive reboots
     run_debug enable_iscsid
+    record_longhorn_data
   fi
   if [[ $PUSH_MODE -eq 1 ]]; then
     # ap-tools owns pushing its add-on images (rke2's push covers only its own list)
@@ -759,9 +762,24 @@ run_install_join_push () {
   fi
 }
 
+unpack_rke2_bundle () {
+  # Air-gapped, rke2_installer.sh works from the files in rke2-save.tar.gz, and goes online without them. Unpack it on
+  # every run: what an earlier bundle left here is of the older versions (F5, spec 34).
+  [[ $AIR_GAPPED_MODE == "1" ]] || return 0
+  if [[ ! -f "$WORKING_DIR/rke2/rke2-save.tar.gz" ]]; then
+    echo "Error: air-gapped, and rke2-save.tar.gz isn't in $WORKING_DIR/rke2. Extract ap-offline.tar.gz again."
+    exit 1
+  fi
+  echo "  Unpacking the bundle's RKE2 files..."
+  # rke2_installer.sh takes the first chart it finds here, which would be an older bundle's
+  rm -f "$WORKING_DIR/rke2/rke2-install/monitoring"/*.tgz
+  tar xzf "$WORKING_DIR/rke2/rke2-save.tar.gz" -C "$WORKING_DIR/rke2"
+}
+
 run_upgrade_rke2 () {
   echo "  Upgrading RKE2 cluster ($UPGRADE_TYPE) to version: $UPGRADE_VERSION"
   rke2_installer_check
+  unpack_rke2_bundle
   cd $WORKING_DIR/rke2
   # AP4 (spec 21): an array, so the registry password reaches rke2 whole. AP9: RKE2_DATA too, as install passes it.
   local -a upgrade_cmd=(upgrade "$UPGRADE_TYPE" "$UPGRADE_VERSION")
@@ -1820,9 +1838,16 @@ run_install_harbor () {
   else
       tar xzf "$WORKING_DIR/ap-utilities/harbor/harbor-offline-package.tar.gz"
   fi
-  PROJECTS=$PROJECTS HARBOR_VERSION=$HARBOR_VERSION HARBOR_PORT=$HARBOR_PORT HARBOR_USERNAME=$SWFS_HARBOR_USER HARBOR_PASSWORD=$SWFS_HARBOR_PASS \
-  COUNTRY=$COUNTRY STATE=$STATE LOCATION=$LOCATION ORGANIZATION=$ORGANIZATION DURATION_DAYS=$DURATION_DAYS REGISTRY_COMMON_NAME=$HARBOR_COMMON_NAME \
-  DEBUG=$DEBUG ./install_harbor.sh install-harbor
+  (
+    # F7 (spec 34): inputs.env sets these without exporting them. Passed on only when set, so install_harbor.sh's own
+    # defaults and records keep working. Exported in a subshell, so the password is on no command line.
+    for v in ROTATE_CA HARBOR_ALLOW_DOWNGRADE HARBOR_DB_PASSWORD HARBOR_FORCE_ONLINE HARBOR_FORCE_REDEPLOY; do
+      if [[ -n "${!v:-}" ]]; then export "${v?}"; fi
+    done
+    PROJECTS=$PROJECTS HARBOR_VERSION=$HARBOR_VERSION HARBOR_PORT=$HARBOR_PORT HARBOR_USERNAME=$SWFS_HARBOR_USER HARBOR_PASSWORD=$SWFS_HARBOR_PASS \
+    COUNTRY=$COUNTRY STATE=$STATE LOCATION=$LOCATION ORGANIZATION=$ORGANIZATION DURATION_DAYS=$DURATION_DAYS REGISTRY_COMMON_NAME=$HARBOR_COMMON_NAME \
+    DEBUG=$DEBUG ./install_harbor.sh install-harbor
+  )
   cd $base_dir
 }
 
@@ -2047,6 +2072,7 @@ run_install_dns_server () {
 
 run_install_velero () {
   rke2_installer_check
+  unpack_rke2_bundle
   cd $WORKING_DIR/rke2
   # AP4 (spec 21): an array, so the registry password reaches rke2 whole
   local -a VELERO_CMD_ARGS=(install velero)
@@ -2054,7 +2080,8 @@ run_install_velero () {
     VELERO_CMD_ARGS=(install velero push -registry "$REGISTRY_INFO" "$REG_USER" "$REG_PASS")
   fi
   echo "  Running Velero install via rke2_installer.sh..."
-  VELERO_VERSION=$VELERO_VERSION VELERO_AWS_PLUGIN_VERSION=$VELERO_AWS_PLUGIN_VERSION \
+  # CNI_TYPE: 'push' sends all of the bundle's images, which has those of this CNI
+  CNI_TYPE=$CNI_TYPE VELERO_VERSION=$VELERO_VERSION VELERO_AWS_PLUGIN_VERSION=$VELERO_AWS_PLUGIN_VERSION \
   CLUSTER_NAME=$CLUSTER_NAME VELERO_BUCKET=$VELERO_BUCKET VELERO_S3_URL=$VELERO_S3_URL \
   VELERO_S3_ACCESS_KEY=$VELERO_S3_ACCESS_KEY VELERO_S3_SECRET_KEY=$VELERO_S3_SECRET_KEY \
   VELERO_BACKUP_NAMESPACES=$VELERO_BACKUP_NAMESPACES VELERO_BACKUP_TTL=$VELERO_BACKUP_TTL \
@@ -2129,6 +2156,7 @@ run_install_monitoring () {
     exit 1
   fi
   resolve_prometheus_storage_class
+  unpack_rke2_bundle
   cd $WORKING_DIR/rke2
   echo "  Installing monitoring stack in RKE2 cluster via rke2_installer.sh..."
   MONITORING_HOST=$MONITORING_HOST \
@@ -2164,20 +2192,52 @@ install_helm_binary () {
   state_set AP_INSTALLED_HELM "/usr/local/bin/helm"
 }
 
+DOWNLOAD_TRIES=3
+DOWNLOAD_RETRY_WAIT=10
+retry_download () {
+  # retry_download <what> <command...> - F9 (spec 34): one failed download shouldn't end an install. Three tries.
+  local what="$1" try
+  shift
+  for (( try = 1; try <= DOWNLOAD_TRIES; try++ )); do
+    if "$@"; then
+      return 0
+    fi
+    if (( try < DOWNLOAD_TRIES )); then
+      echo "  Couldn't download $what (try $try of $DOWNLOAD_TRIES). Trying again in ${DOWNLOAD_RETRY_WAIT}s..."
+      sleep "$DOWNLOAD_RETRY_WAIT"
+    fi
+  done
+  echo "Error: couldn't download $what after $DOWNLOAD_TRIES tries."
+  return 1
+}
+
+fetch_chart () {
+  # fetch_chart <repo/chart> <version> <folder under ap-utilities/helm> - downloads the chart, and sets CHART_FILE to it.
+  # Its file name has the chart's own version, so a version set as 'v0.15.3' or as a range works too.
+  local dir="$WORKING_DIR/ap-utilities/helm/$3"
+  rm -f "$dir/${1#*/}"-*.tgz
+  retry_download "the $1 $2 chart" /usr/local/bin/helm pull "$1" --version "$2" --destination "$dir"
+  CHART_FILE=$(compgen -G "$dir/${1#*/}-*.tgz" | head -n 1 || true)
+  if [[ -z "$CHART_FILE" ]]; then
+    echo "Error: the $1 chart isn't in $dir after its download."
+    return 1
+  fi
+}
+
 helm_repo_setup () {
   echo "  Adding helm charts..."
-  /usr/local/bin/helm repo add metallb https://metallb.github.io/metallb
-  /usr/local/bin/helm repo add haproxytech https://haproxytech.github.io/helm-charts
-  /usr/local/bin/helm repo add longhorn https://charts.longhorn.io
-  /usr/local/bin/helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-  /usr/local/bin/helm repo add fluent https://fluent.github.io/helm-charts
-  /usr/local/bin/helm repo update
+  retry_download "the metallb chart list" /usr/local/bin/helm repo add metallb https://metallb.github.io/metallb
+  retry_download "the haproxytech chart list" /usr/local/bin/helm repo add haproxytech https://haproxytech.github.io/helm-charts
+  retry_download "the longhorn chart list" /usr/local/bin/helm repo add longhorn https://charts.longhorn.io
+  retry_download "the prometheus-community chart list" /usr/local/bin/helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+  retry_download "the fluent chart list" /usr/local/bin/helm repo add fluent https://fluent.github.io/helm-charts
+  retry_download "the chart lists" /usr/local/bin/helm repo update
 }
 
 install_helm () {
   echo "  Installing helm..."
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
-    curl -fsSLo $WORKING_DIR/ap-utilities/helm/helm-v$HELM_VERSION-linux-amd64.tar.gz https://get.helm.sh/helm-v$HELM_VERSION-linux-amd64.tar.gz
+    retry_download "helm v$HELM_VERSION" curl -fsSLo $WORKING_DIR/ap-utilities/helm/helm-v$HELM_VERSION-linux-amd64.tar.gz https://get.helm.sh/helm-v$HELM_VERSION-linux-amd64.tar.gz
   fi
   install_helm_binary
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
@@ -2201,7 +2261,8 @@ controller:
 EOF
   # AP-1: 'upgrade --install' converges on re-runs instead of failing on an existing release
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
-    /usr/local/bin/helm upgrade --install haproxy-ingress haproxytech/kubernetes-ingress --create-namespace --namespace haproxy-controller --version $KUBERNETES_INGRESS_VERSION --set controller.image.tag=$HAPROXY_APP_VERSION -f $WORKING_DIR/ap-utilities/helm/haproxy/haproxy-values.yaml
+    fetch_chart haproxytech/kubernetes-ingress "$KUBERNETES_INGRESS_VERSION" haproxy
+    /usr/local/bin/helm upgrade --install haproxy-ingress "$CHART_FILE" --create-namespace --namespace haproxy-controller --set controller.image.tag=$HAPROXY_APP_VERSION -f $WORKING_DIR/ap-utilities/helm/haproxy/haproxy-values.yaml
   else
     /usr/local/bin/helm upgrade --install haproxy-ingress $WORKING_DIR/ap-utilities/helm/haproxy/kubernetes-ingress-$KUBERNETES_INGRESS_VERSION.tgz --namespace haproxy-controller --create-namespace -f $WORKING_DIR/ap-utilities/helm/haproxy/haproxy-values.yaml
   fi
@@ -2260,9 +2321,10 @@ EOF
   local values_yaml="-f $WORKING_DIR/ap-utilities/helm/longhorn/longhorn-values.yaml"
   # AP-1: 'upgrade --install' converges on re-runs instead of failing on an existing release
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
-    /usr/local/bin/helm upgrade --install longhorn longhorn/longhorn --namespace longhorn-system --create-namespace --version $LONGHORN_VERSION $values_yaml
+    fetch_chart longhorn/longhorn "$LONGHORN_VERSION" longhorn
+    /usr/local/bin/helm upgrade --install longhorn "$CHART_FILE" --namespace longhorn-system --create-namespace $values_yaml
     echo "  Installing longhornctl binary..."
-    if ! curl -fL https://github.com/longhorn/cli/releases/download/v$LONGHORN_VERSION/longhornctl-linux-amd64 -o $WORKING_DIR/ap-utilities/helm/longhorn/longhornctl; then
+    if ! retry_download "longhornctl v$LONGHORN_VERSION" curl -fL https://github.com/longhorn/cli/releases/download/v$LONGHORN_VERSION/longhornctl-linux-amd64 -o $WORKING_DIR/ap-utilities/helm/longhorn/longhornctl; then
       echo "Error: failed to download longhornctl v$LONGHORN_VERSION."
       rm -f $WORKING_DIR/ap-utilities/helm/longhorn/longhornctl
       exit 1
@@ -2357,11 +2419,11 @@ spec:
     - $mgmt_if
 EOF
   # AP-1: 'upgrade --install' converges on re-runs instead of failing on an existing release
+  CHART_FILE="$WORKING_DIR/ap-utilities/helm/metallb/metallb-$METALLB_VERSION.tgz"
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
-    /usr/local/bin/helm upgrade --install metallb metallb/metallb --namespace metallb-system --create-namespace --version $METALLB_VERSION
-  else
-    /usr/local/bin/helm upgrade --install metallb $WORKING_DIR/ap-utilities/helm/metallb/metallb-$METALLB_VERSION.tgz --namespace metallb-system --create-namespace
+    fetch_chart metallb/metallb "$METALLB_VERSION" metallb
   fi
+  /usr/local/bin/helm upgrade --install metallb "$CHART_FILE" --namespace metallb-system --create-namespace
   check_namespace_pods_ready "metallb-system"
   apply_metallb_config "$WORKING_DIR/ap-utilities/helm/metallb/metallb-config.yaml"
 }
@@ -2396,8 +2458,32 @@ ap_bundle_prep () {
   if [[ $INSTALL_TYPE == "ap-bundle" ]]; then
     ap_host_config
     install_reg_docker
+    registry_login_check
     extract_ap_bundle
   fi
+}
+
+registry_login_check () {
+  # F3 (spec 34): try the -registry login before the 16 GB download. Dell's installer logs in with this host's Docker, so
+  # Docker tries it here too; a registry that uses tokens answers 401 to a plain request even when the login is right.
+  # DOCKER_CONFIG points at a temporary folder, so the login isn't saved.
+  echo "  Checking the login to the registry $REGISTRY_INFO..."
+  local cfg out rc=0
+  cfg=$(mktemp -d)
+  out=$(printf '%s' "$REG_PASS" | DOCKER_CONFIG="$cfg" docker login --username "$REG_USER" --password-stdin "$REGISTRY_INFO" 2>&1) || rc=$?
+  rm -rf "$cfg"
+  if [[ $rc -eq 0 ]]; then
+    echo "  The registry accepts it."
+    return 0
+  fi
+  if [[ "${out,,}" =~ unauthorized|denied|forbidden|incorrect\ username|401|403 ]]; then
+    echo "Error: the registry $REGISTRY_INFO refuses the login given with -registry (user '$REG_USER')."
+    echo "  Dell's installer would fail with it when it pushes the images. For a Harbor that ap-tools installed, the user and"
+    echo "  password are SWFS_HARBOR_USER and SWFS_HARBOR_PASS as they were at 'install harbor'."
+  else
+    echo "Error: couldn't log in to the registry $REGISTRY_INFO: $(tail -n 1 <<< "$out")"
+  fi
+  exit 1
 }
 
 reg_ca_checksum () {
@@ -2415,6 +2501,11 @@ reg_ca_checksum () {
 install_reg_docker () {
   echo "  Running checks for Registry Certificate and Docker engine..."
   image_pull_push_check
+  # In a new folder, the bundle's Docker packages are still packed (F5, spec 34)
+  if ! compgen -G "$WORKING_DIR/rke2/rke2-install/rke2-utilities/container_images_*.tar.gz" >/dev/null; then
+    unpack_rke2_bundle
+  fi
+  mkdir -p $WORKING_DIR/rke2/rke2-install/rke2-utilities
   cp $WORKING_DIR/ap-utilities/images/image_pull_push.sh $WORKING_DIR/rke2/rke2-install/rke2-utilities
   # rke2_installer.sh (spec 12) reuses its copy only when this record names its IMAGE_PULL_PUSH_REF, which is ours
   printf '%s\n' "$IMAGE_PULL_PUSH_REF" > $WORKING_DIR/rke2/rke2-install/rke2-utilities/.image_pull_push.sh.ref
@@ -2422,9 +2513,8 @@ install_reg_docker () {
   local docker_preexisted="false"
   command -v docker >/dev/null 2>&1 && docker_preexisted="true"
   state_record_once AP_DOCKER_PREEXISTED "$docker_preexisted"
-  # AP-10: capture the registry CA state around reg-cert so services are only bounced
-  # when the certificate actually changed (ap-bundle re-runs no longer restart docker
-  # and the whole control plane every time).
+  # AP-10: capture the registry CA state around reg-cert so rke2-server is only restarted
+  # when the certificate actually changed.
   local cert_before cert_after
   cert_before=$(reg_ca_checksum)
   ./image_pull_push.sh reg-cert $REGISTRY_INFO
@@ -2450,12 +2540,8 @@ install_reg_docker () {
       ./image_pull_push.sh docker -f "$file"
     done
   fi
-  if [[ "$cert_before" != "$cert_after" ]] || ! systemctl is-active --quiet docker; then
-    echo "  restarting docker service..."
-    systemctl restart docker
-  else
-    echo "  Registry certificate unchanged and docker is running - skipping docker restart."
-  fi
+  # F2 (spec 34): no Docker restart, which would stop every container here. Docker reads /etc/docker/certs.d at each
+  # connection, where reg-cert puts the CA, and images-pull-push starts a Docker that isn't running.
   if [[ "$cert_before" != "$cert_after" ]]; then
     if systemctl is-active --quiet rke2-server.service; then
       echo "  restarting rke2-server.service..."
@@ -3343,8 +3429,112 @@ remove_ap_host_changes () {
   state_unset AP_DOCKER_PREEXISTED
 }
 
+# Longhorn's data (F6, spec 34). Nothing else removes it: not rke2-installer, nor RKE2's own uninstall.
+LONGHORN_DEFAULT_DATA=/var/lib/longhorn
+LONGHORN_DATA=()
+# What Longhorn puts in a disk's folder. Only these are deleted from a PVC_DATA folder.
+LONGHORN_ENTRIES=(replicas backing-images engine-binaries unix-domain-socket longhorn-disk.cfg)
+
+record_longhorn_data () {
+  # At install and join: where Longhorn keeps this node's data, or 'none' with local-path storage
+  if [[ "$INSTALL_LOCAL_PATH_PROVISIONER" != "false" ]]; then
+    state_set AP_LONGHORN_DATA "none"
+    return 0
+  fi
+  [[ "$(state_get AP_LONGHORN_DATA)" != "none" ]] || state_unset AP_LONGHORN_DATA
+  # Once: a re-run with another PVC_DATA doesn't move the data that's already there
+  if [[ "$PVC_DATA" == "default" ]]; then
+    state_record_once AP_LONGHORN_DATA "$LONGHORN_DEFAULT_DATA"
+  else
+    state_record_once AP_LONGHORN_DATA "$PVC_DATA"
+  fi
+}
+
+find_longhorn_data () {
+  # Fills LONGHORN_DATA with the folders on this host that hold Longhorn's data: the cluster's own list while it still
+  # answers, what the install recorded, PVC_DATA, and Longhorn's default. A folder other than the default counts only with
+  # the longhorn-disk.cfg that Longhorn puts in each of its disks.
+  LONGHORN_DATA=()
+  local recorded dir
+  recorded=$(state_get AP_LONGHORN_DATA)
+  [[ "$recorded" != "none" ]] || return 0
+  [[ -n "$recorded" || "$INSTALL_LOCAL_PATH_PROVISIONER" == "false" ]] || return 0
+  while IFS= read -r dir; do
+    while [[ "$dir" == */ ]]; do dir=${dir%/}; done
+    [[ "$dir" == /* && " ${LONGHORN_DATA[*]} " != *" $dir "* ]] || continue
+    if [[ "$dir" == "$LONGHORN_DEFAULT_DATA" ]]; then
+      [[ -n "$(ls -A "$dir" 2>/dev/null)" ]] || continue
+    else
+      [[ -f "$dir/longhorn-disk.cfg" ]] || continue
+    fi
+    LONGHORN_DATA+=("$dir")
+  done < <(
+    if systemctl is-active --quiet rke2-server.service 2>/dev/null; then
+      ap_kubectl --request-timeout=15s get nodes.longhorn.io -n longhorn-system \
+        -o jsonpath='{range .items[*].spec.disks.*}{.path}{"\n"}{end}' 2>/dev/null || true
+    fi
+    printf '%s\n' "$recorded" "$PVC_DATA" "$LONGHORN_DEFAULT_DATA"
+  )
+}
+
+check_longhorn_data_kept () {
+  # RKE2's uninstall deletes its own folders whole, with any Longhorn data inside them
+  local dir parent
+  for dir in "${LONGHORN_DATA[@]}"; do
+    for parent in "$RKE2_DATA" "$KUBELET_DATA" /var/lib/rancher/rke2 /var/lib/kubelet; do
+      while [[ "$parent" == */ ]]; do parent=${parent%/}; done
+      [[ "$parent" == /* ]] || continue
+      if [[ "$(readlink -m "$dir")/" == "$(readlink -m "$parent")/"* ]]; then
+        echo "Error: KEEP_LONGHORN_DATA=true can't keep $dir: it's inside $parent, which RKE2's uninstall deletes."
+        echo "  Nothing has been changed. Copy the data elsewhere first, or uninstall without KEEP_LONGHORN_DATA."
+        exit 1
+      fi
+    done
+  done
+}
+
+remove_longhorn_data () {
+  # In Longhorn's default folder, everything. In a PVC_DATA folder only Longhorn's own entries, because other things may be
+  # kept there. Another filesystem mounted inside is left alone, and a folder that is itself a mount or a link stays, empty.
+  local dir entry left
+  for dir in "${LONGHORN_DATA[@]}"; do
+    echo "  Deleting Longhorn's data in $dir..."
+    if [[ "$dir" == "$LONGHORN_DEFAULT_DATA" ]]; then
+      find "$dir/" -xdev -mindepth 1 -delete 2>/dev/null || true
+      rmdir "$dir" 2>/dev/null || true
+      left=$(ls -A "$dir" 2>/dev/null || true)
+    else
+      left=""
+      for entry in "${LONGHORN_ENTRIES[@]}"; do
+        rm -rf --one-file-system -- "${dir:?}/$entry" 2>/dev/null || true
+        [[ ! -e "$dir/$entry" ]] || left+="$entry "
+      done
+    fi
+    [[ -z "$left" ]] || echo "  WARNING: some of it couldn't be deleted. Still in $dir: $(xargs <<< "$left")"
+  done
+  state_unset AP_LONGHORN_DATA
+}
+
 run_uninstall_rke2 () {
+  local longhorn_line="" dir
+  find_longhorn_data
+  for dir in "${LONGHORN_DATA[@]}"; do
+    if [[ "$dir" == "$LONGHORN_DEFAULT_DATA" ]]; then
+      longhorn_line+="${longhorn_line:+, }$dir ($(du -shx "$dir/" 2>/dev/null | cut -f1 || true))"
+    else
+      longhorn_line+="${longhorn_line:+, }$dir ($(cd "$dir" && du -chx "${LONGHORN_ENTRIES[@]}" 2>/dev/null | tail -n 1 | cut -f1 || true), Longhorn's own files only)"
+    fi
+  done
+  if [[ -z "$longhorn_line" ]]; then
+    longhorn_line="No Longhorn data was found on this host."
+  elif [[ "${KEEP_LONGHORN_DATA,,}" == "true" ]]; then
+    check_longhorn_data_kept
+    longhorn_line="KEEP_LONGHORN_DATA=true: Longhorn's data stays on this host, in $longhorn_line."
+  else
+    longhorn_line="Longhorn's data on this host is deleted: $longhorn_line. KEEP_LONGHORN_DATA=true keeps it."
+  fi
   confirm_destructive "'uninstall rke2' DESTROYS this cluster node. On the last/only server node this deletes ALL Longhorn persistent volumes - every PVC, including Dell Automation Platform's data." \
+    "$longhorn_line" \
     "Velero backups stored on external S3 survive; everything in-cluster is lost." \
     "Harbor and SeaweedFS hosts are NOT touched - use 'uninstall harbor' / 'uninstall swfs' on those hosts."
   if [[ ! -f $WORKING_DIR/rke2/rke2_installer.sh ]]; then
@@ -3359,6 +3549,8 @@ run_uninstall_rke2 () {
   RKE2_DATA=$RKE2_DATA KUBELET_DATA=$KUBELET_DATA PVC_DATA=$PVC_DATA \
   INSTALL_LOCAL_PATH_PROVISIONER=$INSTALL_LOCAL_PATH_PROVISIONER DEBUG=$DEBUG ./rke2_installer.sh uninstall
   cd $base_dir
+  # After RKE2 is gone, so nothing still writes there
+  [[ "${KEEP_LONGHORN_DATA,,}" == "true" ]] || remove_longhorn_data
   remove_ap_host_changes
   echo "  rke2 uninstall complete."
 }
@@ -3698,7 +3890,14 @@ download_swfs () {
   fetch_subtool "$WORKING_DIR/ap-utilities/swfs/install-seaweedfs" \
     "$(subtool_url seaweedfs-installer "$SWFS_INSTALLER_REF" install-seaweedfs)" "$SWFS_INSTALLER_REF"
   cd $WORKING_DIR/ap-utilities/swfs
-  ARTIFACTS_TO_DOWNLOAD=$ARTIFACTS_TO_DOWNLOAD DEBUG=$DEBUG LICENSE_OFFER_CONTACT="$LICENSE_OFFER_CONTACT" ./install-seaweedfs save
+  # 'save' packs all of utilities/, so an earlier offline-prep's images and files here would go into this bundle too:
+  # SeaweedFS's old images, and the sample image that was downloaded by default until v2.1.0 (F8, spec 34)
+  rm -f utilities/container_images_*.tar.gz
+  if [[ "$ARTIFACTS_TO_DOWNLOAD" != *jammy-server-cloudimg-amd64.img* ]]; then
+    rm -f utilities/artifacts/jammy-server-cloudimg-amd64.img
+  fi
+  SWFS_IMAGE=$SWFS_IMAGE CADDY_IMAGE=$CADDY_IMAGE ARTIFACTS_TO_DOWNLOAD=$ARTIFACTS_TO_DOWNLOAD DEBUG=$DEBUG \
+  LICENSE_OFFER_CONTACT="$LICENSE_OFFER_CONTACT" ./install-seaweedfs save
   cd $base_dir
 }
 
@@ -3706,7 +3905,7 @@ download_harbor () {
   fetch_subtool "$WORKING_DIR/ap-utilities/harbor/install_harbor.sh" \
     "$(subtool_url harbor-registry-installer "$HARBOR_INSTALLER_REF" install_harbor.sh)" "$HARBOR_INSTALLER_REF"
   cd $WORKING_DIR/ap-utilities/harbor
-  DEBUG=$DEBUG LICENSE_OFFER_CONTACT="$LICENSE_OFFER_CONTACT" ./install_harbor.sh offline-prep
+  HARBOR_VERSION=$HARBOR_VERSION DEBUG=$DEBUG LICENSE_OFFER_CONTACT="$LICENSE_OFFER_CONTACT" ./install_harbor.sh offline-prep
   cd $base_dir
 }
 
@@ -3745,25 +3944,20 @@ download_rke2 () {
 
 download_helm_binaries () {
   echo "  Downloading helm binary..."
-  curl -fsSLo $WORKING_DIR/ap-utilities/helm/helm-v$HELM_VERSION-linux-amd64.tar.gz https://get.helm.sh/helm-v$HELM_VERSION-linux-amd64.tar.gz
+  retry_download "helm v$HELM_VERSION" curl -fsSLo $WORKING_DIR/ap-utilities/helm/helm-v$HELM_VERSION-linux-amd64.tar.gz https://get.helm.sh/helm-v$HELM_VERSION-linux-amd64.tar.gz
   install_helm_binary
   helm_repo_setup
   echo "  Pulling helm charts..."
-  # HAPROXY
-  cd $WORKING_DIR/ap-utilities/helm/haproxy
-  /usr/local/bin/helm pull haproxytech/kubernetes-ingress --version $KUBERNETES_INGRESS_VERSION
-  # LONGHORN
+  fetch_chart haproxytech/kubernetes-ingress "$KUBERNETES_INGRESS_VERSION" haproxy
+  fetch_chart longhorn/longhorn "$LONGHORN_VERSION" longhorn
+  fetch_chart metallb/metallb "$METALLB_VERSION" metallb
   cd $WORKING_DIR/ap-utilities/helm/longhorn
-  /usr/local/bin/helm pull longhorn/longhorn --version $LONGHORN_VERSION
   echo "  Downloading longhornctl binary..."
-  if ! curl -fL https://github.com/longhorn/cli/releases/download/v$LONGHORN_VERSION/longhornctl-linux-amd64 -o longhornctl; then
+  if ! retry_download "longhornctl v$LONGHORN_VERSION" curl -fL https://github.com/longhorn/cli/releases/download/v$LONGHORN_VERSION/longhornctl-linux-amd64 -o longhornctl; then
     echo "Error: failed to download longhornctl v$LONGHORN_VERSION."
     rm -f longhornctl
     exit 1
   fi
-  # METALLB
-  cd $WORKING_DIR/ap-utilities/helm/metallb
-  /usr/local/bin/helm pull metallb/metallb --version $METALLB_VERSION
   # NOTE: monitoring charts (kube-prometheus-stack, fluent-bit) are downloaded by rke2_installer.sh
   # save workflow into rke2-install/monitoring/ and packaged into rke2-save.tar.gz. They do not
   # need to be downloaded here.
@@ -3834,14 +4028,14 @@ generate_images_file () {
   # Haproxy images
   echo "haproxytech/kubernetes-ingress:$HAPROXY_APP_VERSION" > $list_dir/ap-addon-images.tmp
   # Longhorn images
-  if ! curl -sfL https://github.com/longhorn/longhorn/releases/download/v$LONGHORN_VERSION/longhorn-images.txt -o $WORKING_DIR/ap-utilities/helm/longhorn/longhorn-images.txt; then
+  if ! retry_download "Longhorn's image list" curl -sfL https://github.com/longhorn/longhorn/releases/download/v$LONGHORN_VERSION/longhorn-images.txt -o $WORKING_DIR/ap-utilities/helm/longhorn/longhorn-images.txt; then
     echo "Error: failed to download longhorn-images.txt for v$LONGHORN_VERSION."
     rm -f $list_dir/ap-addon-images.tmp
     exit 1
   fi
   cat $WORKING_DIR/ap-utilities/helm/longhorn/longhorn-images.txt >> $list_dir/ap-addon-images.tmp
   # Metallb images
-  if ! curl -sfL https://raw.githubusercontent.com/metallb/metallb/v$METALLB_VERSION/config/manifests/metallb-frr.yaml -o $WORKING_DIR/ap-utilities/helm/metallb/metallb-frr.yaml; then
+  if ! retry_download "MetalLB's manifest" curl -sfL https://raw.githubusercontent.com/metallb/metallb/v$METALLB_VERSION/config/manifests/metallb-frr.yaml -o $WORKING_DIR/ap-utilities/helm/metallb/metallb-frr.yaml; then
     echo "Error: failed to download the metallb v$METALLB_VERSION manifest."
     rm -f $list_dir/ap-addon-images.tmp
     exit 1
@@ -4000,7 +4194,9 @@ create_offline_prep_archive () {
     # it alongside the zip doubles the archive (~38G tree + ~19G zip carrying the
     # same payload). The air-gapped target re-extracts from the zip anyway.
     # These folders, and ap-install/upgrade, also hold the logs of Dell's installer, which must not leave this host.
-    if ! tar -czf "$base_dir/ap-offline.tar.gz.partial" -C "$base_dir" --exclude='ap-install/bundle' --exclude='ap-install/ddpc-bundle' --exclude='ap-install/upgrade' ap-install ap-tools LICENSES $extra_files; then
+    # Nor must SeaweedFS's logs: they hold its admin password and S3 keys (F4, spec 34).
+    if ! tar -czf "$base_dir/ap-offline.tar.gz.partial" -C "$base_dir" --exclude='ap-install/bundle' --exclude='ap-install/ddpc-bundle' --exclude='ap-install/upgrade' \
+        --exclude='ap-install/ap-utilities/swfs/*.log' ap-install ap-tools LICENSES $extra_files; then
         rm -f "$base_dir/ap-offline.tar.gz.partial"
         echo "Error: failed to create ap-offline.tar.gz (disk space?). No archive was left behind."
         exit 1
@@ -4323,7 +4519,7 @@ fetch_subtool () {
         fi
     fi
     echo "  Downloading $(basename "$dest") ($ref)..."
-    if ! curl -fsSL "$url" -o "$dest.tmp"; then
+    if ! retry_download "$(basename "$dest")" curl -fsSL "$url" -o "$dest.tmp"; then
         echo "Error: failed to download $url"
         echo "  Check the ref and internet connectivity, then retry."
         rm -f "$dest.tmp"
@@ -4457,14 +4653,15 @@ check_namespace_pods_ready() {
     done
     local current_pods_not_ready
     current_pods_not_ready=$(kubectl get pods -n $ns --no-headers | awk '{print $2}' | awk -F'/' '{if ($1 != $2) print $0}' | wc -l)
+    # The pods before the clock (F9, spec 34): pods that came up in the last seconds count as ready
+    if [ "$current_pods_not_ready" -eq 0 ]; then
+      break
+    fi
     local elapsed_time=$(($(date +%s) - start_time))
     if [ "$elapsed_time" -ge "$timeout_seconds" ]; then
       echo "Error: Timeout reached after $timeout_seconds seconds. Not all pods are ready." >&2
       kubectl get pods -A
       return 1
-    fi
-    if [ "$current_pods_not_ready" -eq 0 ]; then
-      break
     fi
     echo "  - Wating on $current_pods_not_ready pods..."
     echo "  - Elapsed: ${elapsed_time}s/${timeout_seconds}s"

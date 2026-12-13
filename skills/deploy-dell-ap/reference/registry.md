@@ -5,7 +5,7 @@ DAP pulls its container images from an OCI registry. Two supported patterns:
 ## Option A — let ap-tools install Harbor
 `sudo ./ap-tools install harbor` stands up Harbor on the host with a self-signed certificate and
 pre-creates every project DAP needs. Defaults:
-- Admin: `admin` / `Harbor12345` — **change it.**
+- Admin: `admin` / the `SWFS_HARBOR_PASS` given to `install harbor` (default `changeme`) — **set your own**, and use the same one in `-registry`.
 - Hostname: `registry.<hostname>.<base-domain>` on port `8443`.
 
 ## Option B — use an existing external registry

@@ -13,7 +13,7 @@ Spec 34 (chubtoad-automation).
   `/var/lib/longhorn`. The warning names the folder and its size. In a custom `PVC_DATA` only Longhorn's own entries go.
   `KEEP_LONGHORN_DATA=true` keeps the data. **Scripts that set `AP_ASSUME_YES=true` delete it too.**
 - **No sample file by default.** `install swfs` and `offline-prep` downloaded a 685 MB Ubuntu image for the share, and
-  both failed when that site was down. Files you list in `ARTIFACTS_TO_DOWNLOAD` are still downloaded.
+  both failed when that site was down. The offline bundle is about 1 GB smaller. Files you list in `ARTIFACTS_TO_DOWNLOAD` are still downloaded.
 
 ### Fixed
 - **`install ap-bundle` and `install ddpc-bundle -registry` restarted Docker** when the registry's certificate was new or
@@ -23,7 +23,8 @@ Spec 34 (chubtoad-automation).
   download, and stops if it's refused.
 - **`ap-offline.tar.gz` could hold SeaweedFS's admin password and S3 keys,** in the log of an `install swfs` run from the
   same folder before `offline-prep`. The logs are left out now. Check a bundle you already have with
-  `tar tzf ap-offline.tar.gz | grep 'seaweedfs-.*log'`. If that lists a file, change that SeaweedFS's password and keys.
+  `tar xzOf ap-offline.tar.gz ap-install/ap-utilities/swfs/seaweedfs-install.log | grep -c 'API Secret'`. If that prints
+  1 or more, change that SeaweedFS's password and keys. A host that only ever built bundles has a harmless log.
 - **Air-gapped, `install velero`, `install monitoring` and `upgrade rke2` didn't unpack the bundle's RKE2 files.** In a new
   folder they tried to go online; in an old one they used the previous bundle's files.
 - **Settings in `inputs.env` that did nothing:** `ROTATE_CA`, `HARBOR_ALLOW_DOWNGRADE`, `HARBOR_DB_PASSWORD`,
@@ -31,6 +32,12 @@ Spec 34 (chubtoad-automation).
   `CADDY_IMAGE` for `offline-prep`, which bundled the default versions.
 - **One failed download ended `install rke2` or `offline-prep`.** Charts and tools are now tried three times. Pods that
   become ready in the last seconds of the five-minute check count as ready.
+
+### Known problem
+- **Air-gapped, `push` and `install rke2 push` fail on a host without Docker** ("install_packages.sh: No such file or
+  directory"), since v2.0.0. Install Docker from the bundle first, in `ap-install/ap-utilities/images`:
+  `sudo ./image_pull_push.sh docker -f container_images_*.tar.gz`. The fix belongs in rke2-installer, and comes with its
+  next release.
 
 ## v2.1.0 — 2026-12-13 — `upgrade dap` and `upgrade ddpc`
 

@@ -3415,6 +3415,8 @@ remove_ap_host_changes () {
 # Longhorn's data (F6, spec 34). Nothing else removes it: not rke2-installer, nor RKE2's own uninstall.
 LONGHORN_DEFAULT_DATA=/var/lib/longhorn
 LONGHORN_DATA=()
+# What Longhorn puts in a disk's folder. Only these are deleted from a PVC_DATA folder.
+LONGHORN_ENTRIES=(replicas backing-images engine-binaries unix-domain-socket longhorn-disk.cfg)
 
 record_longhorn_data () {
   # At install and join: where Longhorn keeps this node's data, or 'none' with local-path storage
@@ -3470,7 +3472,7 @@ remove_longhorn_data () {
       left=$(ls -A "$dir" 2>/dev/null || true)
     else
       left=""
-      for entry in replicas backing-images engine-binaries unix-domain-socket longhorn-disk.cfg; do
+      for entry in "${LONGHORN_ENTRIES[@]}"; do
         rm -rf --one-file-system -- "${dir:?}/$entry" 2>/dev/null || true
         [[ ! -e "$dir/$entry" ]] || left+="$entry "
       done
@@ -3484,7 +3486,11 @@ run_uninstall_rke2 () {
   local longhorn_line="" dir
   find_longhorn_data
   for dir in "${LONGHORN_DATA[@]}"; do
-    longhorn_line+="${longhorn_line:+, }$dir ($(du -shx "$dir/" 2>/dev/null | cut -f1 || true))"
+    if [[ "$dir" == "$LONGHORN_DEFAULT_DATA" ]]; then
+      longhorn_line+="${longhorn_line:+, }$dir ($(du -shx "$dir/" 2>/dev/null | cut -f1 || true))"
+    else
+      longhorn_line+="${longhorn_line:+, }$dir ($(cd "$dir" && du -chx "${LONGHORN_ENTRIES[@]}" 2>/dev/null | tail -n 1 | cut -f1 || true), Longhorn's own files only)"
+    fi
   done
   if [[ -z "$longhorn_line" ]]; then
     longhorn_line="No Longhorn data was found on this host."

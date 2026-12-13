@@ -59,10 +59,12 @@ longhorn_disk() { # longhorn_disk <folder>: what Longhorn leaves in one of its d
 @test "a custom PVC_DATA loses Longhorn's own entries only" {
   PVC_DATA=$T/data/
   longhorn_disk "$T/data"
+  head -c 5000000 /dev/zero > "$T/data/big"   # not Longhorn's, so not in the size
   echo mine > "$T/data/mine.txt"; mkdir "$T/data/other"; echo mine > "$T/data/other/f"
   run run_uninstall_rke2
   [ "$status" -eq 0 ]
-  [[ "$output" == *"is deleted: $T/data ("* ]]
+  [[ "$output" =~ "is deleted: $T/data ("[0-9.]+"K, Longhorn's own files only)" ]]
+  [ -f "$T/data/big" ]
   [ ! -e "$T/data/replicas" ]
   [ ! -e "$T/data/longhorn-disk.cfg" ]
   [ "$(cat "$T/data/mine.txt" "$T/data/other/f")" = "mine

@@ -976,6 +976,7 @@ on the old one. Upgrade those from the orchestrator's UI; ap-tools doesn't.
 - **If Dell's installer stops partway,** fix the cause and run the same command again. It continues after its last finished
   step. It can't undo one.
 - **Pods are ready before DAP is.** After a restart it took 18 to 23 minutes until everyone could sign in. `verify` waits.
+  After a reboot, give it 5 minutes first: until then, Kubernetes can still list pods as healthy from before the reboot.
 - **The client's secret shows in the process list** while Dell's DAP installer runs. Use a host where nobody else logs in,
   or a client you delete afterwards.
 - **Leave out `-registry` for `upgrade ddpc`.** The new pods then use the login DAP already has. With `-registry` they

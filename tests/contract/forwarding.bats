@@ -129,3 +129,11 @@ install_rke2_with_stubs() {
   load_script ap-tools
   [ -z "$ARTIFACTS_TO_DOWNLOAD" ]
 }
+@test "spec 34, F5: install velero tells rke2-installer the CNI, whose images 'push' needs from the bundle" {
+  rke2_installer_check() { fake "$WORKING_DIR/rke2/rke2_installer.sh"; }
+  mkdir -p "$WORKING_DIR/rke2"
+  PUSH_MODE=0 CNI_TYPE=calico
+  run_install_velero
+  sent 'ARGS install velero'
+  sent 'CNI_TYPE=calico'
+}

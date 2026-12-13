@@ -107,3 +107,15 @@ mine" ]
   run run_uninstall_rke2
   [ -f "$LONGHORN_DEFAULT_DATA/longhorn-disk.cfg" ]
 }
+@test "KEEP_LONGHORN_DATA=true stops when the data is inside a folder RKE2's uninstall deletes" {
+  longhorn_disk "$T/rke2/longhorn"
+  KEEP_LONGHORN_DATA=true PVC_DATA=$T/rke2/longhorn RKE2_DATA=$T/rke2/
+  run run_uninstall_rke2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"can't keep $T/rke2/longhorn: it's inside $T/rke2, which RKE2's uninstall deletes."* ]]
+  ! called "ARGS uninstall" || false
+  RKE2_DATA=$T/rke   # only the start of the name is the same
+  run run_uninstall_rke2
+  [ "$status" -eq 0 ]
+  [ -f "$T/rke2/longhorn/longhorn-disk.cfg" ]
+}

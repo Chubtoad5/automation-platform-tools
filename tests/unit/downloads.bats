@@ -51,3 +51,14 @@ prev=""; for a in "$@"; do [ "$prev" = "-o" ] && echo "#!/bin/bash" > "$a"; prev
   [ "$status" -eq 1 ]
   [[ "$output" == *"Timeout reached after 300 seconds"* ]]
 }
+@test "a chart is installed from the file that came, whatever way its version was written" {
+  WORKING_DIR=$BATS_TEST_TMPDIR/w; mkdir -p "$WORKING_DIR/ap-utilities/helm/metallb"
+  touch "$WORKING_DIR/ap-utilities/helm/metallb/metallb-0.14.0.tgz"
+  # helm is called by its full path, so the stub stands in for the whole download
+  retry_download() { touch "$WORKING_DIR/ap-utilities/helm/metallb/metallb-0.15.3.tgz"; }
+  fetch_chart metallb/metallb v0.15.3 metallb
+  [ "$CHART_FILE" = "$WORKING_DIR/ap-utilities/helm/metallb/metallb-0.15.3.tgz" ]
+  retry_download() { :; }
+  run fetch_chart metallb/metallb v0.15.3 metallb
+  [ "$status" -eq 1 ]
+}

@@ -771,6 +771,8 @@ unpack_rke2_bundle () {
     exit 1
   fi
   echo "  Unpacking the bundle's RKE2 files..."
+  # rke2_installer.sh takes the first chart it finds here, which would be an older bundle's
+  rm -f "$WORKING_DIR/rke2/rke2-install/monitoring"/*.tgz
   tar xzf "$WORKING_DIR/rke2/rke2-save.tar.gz" -C "$WORKING_DIR/rke2"
 }
 
@@ -2078,7 +2080,8 @@ run_install_velero () {
     VELERO_CMD_ARGS=(install velero push -registry "$REGISTRY_INFO" "$REG_USER" "$REG_PASS")
   fi
   echo "  Running Velero install via rke2_installer.sh..."
-  VELERO_VERSION=$VELERO_VERSION VELERO_AWS_PLUGIN_VERSION=$VELERO_AWS_PLUGIN_VERSION \
+  # CNI_TYPE: 'push' sends all of the bundle's images, which has those of this CNI
+  CNI_TYPE=$CNI_TYPE VELERO_VERSION=$VELERO_VERSION VELERO_AWS_PLUGIN_VERSION=$VELERO_AWS_PLUGIN_VERSION \
   CLUSTER_NAME=$CLUSTER_NAME VELERO_BUCKET=$VELERO_BUCKET VELERO_S3_URL=$VELERO_S3_URL \
   VELERO_S3_ACCESS_KEY=$VELERO_S3_ACCESS_KEY VELERO_S3_SECRET_KEY=$VELERO_S3_SECRET_KEY \
   VELERO_BACKUP_NAMESPACES=$VELERO_BACKUP_NAMESPACES VELERO_BACKUP_TTL=$VELERO_BACKUP_TTL \
@@ -2209,8 +2212,16 @@ retry_download () {
 }
 
 fetch_chart () {
-  # fetch_chart <repo/chart> <version> <folder under ap-utilities/helm> - the chart's .tgz, as an offline bundle has it
-  retry_download "the $1 $2 chart" /usr/local/bin/helm pull "$1" --version "$2" --destination "$WORKING_DIR/ap-utilities/helm/$3"
+  # fetch_chart <repo/chart> <version> <folder under ap-utilities/helm> - downloads the chart, and sets CHART_FILE to it.
+  # Its file name has the chart's own version, so a version set as 'v0.15.3' or as a range works too.
+  local dir="$WORKING_DIR/ap-utilities/helm/$3"
+  rm -f "$dir/${1#*/}"-*.tgz
+  retry_download "the $1 $2 chart" /usr/local/bin/helm pull "$1" --version "$2" --destination "$dir"
+  CHART_FILE=$(compgen -G "$dir/${1#*/}-*.tgz" | head -n 1 || true)
+  if [[ -z "$CHART_FILE" ]]; then
+    echo "Error: the $1 chart isn't in $dir after its download."
+    return 1
+  fi
 }
 
 helm_repo_setup () {
@@ -2251,7 +2262,7 @@ EOF
   # AP-1: 'upgrade --install' converges on re-runs instead of failing on an existing release
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
     fetch_chart haproxytech/kubernetes-ingress "$KUBERNETES_INGRESS_VERSION" haproxy
-    /usr/local/bin/helm upgrade --install haproxy-ingress $WORKING_DIR/ap-utilities/helm/haproxy/kubernetes-ingress-$KUBERNETES_INGRESS_VERSION.tgz --create-namespace --namespace haproxy-controller --set controller.image.tag=$HAPROXY_APP_VERSION -f $WORKING_DIR/ap-utilities/helm/haproxy/haproxy-values.yaml
+    /usr/local/bin/helm upgrade --install haproxy-ingress "$CHART_FILE" --create-namespace --namespace haproxy-controller --set controller.image.tag=$HAPROXY_APP_VERSION -f $WORKING_DIR/ap-utilities/helm/haproxy/haproxy-values.yaml
   else
     /usr/local/bin/helm upgrade --install haproxy-ingress $WORKING_DIR/ap-utilities/helm/haproxy/kubernetes-ingress-$KUBERNETES_INGRESS_VERSION.tgz --namespace haproxy-controller --create-namespace -f $WORKING_DIR/ap-utilities/helm/haproxy/haproxy-values.yaml
   fi
@@ -2311,7 +2322,7 @@ EOF
   # AP-1: 'upgrade --install' converges on re-runs instead of failing on an existing release
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
     fetch_chart longhorn/longhorn "$LONGHORN_VERSION" longhorn
-    /usr/local/bin/helm upgrade --install longhorn $WORKING_DIR/ap-utilities/helm/longhorn/longhorn-$LONGHORN_VERSION.tgz --namespace longhorn-system --create-namespace $values_yaml
+    /usr/local/bin/helm upgrade --install longhorn "$CHART_FILE" --namespace longhorn-system --create-namespace $values_yaml
     echo "  Installing longhornctl binary..."
     if ! retry_download "longhornctl v$LONGHORN_VERSION" curl -fL https://github.com/longhorn/cli/releases/download/v$LONGHORN_VERSION/longhornctl-linux-amd64 -o $WORKING_DIR/ap-utilities/helm/longhorn/longhornctl; then
       echo "Error: failed to download longhornctl v$LONGHORN_VERSION."
@@ -2408,10 +2419,11 @@ spec:
     - $mgmt_if
 EOF
   # AP-1: 'upgrade --install' converges on re-runs instead of failing on an existing release
+  CHART_FILE="$WORKING_DIR/ap-utilities/helm/metallb/metallb-$METALLB_VERSION.tgz"
   if [[ $AIR_GAPPED_MODE == "0" ]]; then
     fetch_chart metallb/metallb "$METALLB_VERSION" metallb
   fi
-  /usr/local/bin/helm upgrade --install metallb $WORKING_DIR/ap-utilities/helm/metallb/metallb-$METALLB_VERSION.tgz --namespace metallb-system --create-namespace
+  /usr/local/bin/helm upgrade --install metallb "$CHART_FILE" --namespace metallb-system --create-namespace
   check_namespace_pods_ready "metallb-system"
   apply_metallb_config "$WORKING_DIR/ap-utilities/helm/metallb/metallb-config.yaml"
 }
@@ -2489,6 +2501,11 @@ reg_ca_checksum () {
 install_reg_docker () {
   echo "  Running checks for Registry Certificate and Docker engine..."
   image_pull_push_check
+  # In a new folder, the bundle's Docker packages are still packed (F5, spec 34)
+  if ! compgen -G "$WORKING_DIR/rke2/rke2-install/rke2-utilities/container_images_*.tar.gz" >/dev/null; then
+    unpack_rke2_bundle
+  fi
+  mkdir -p $WORKING_DIR/rke2/rke2-install/rke2-utilities
   cp $WORKING_DIR/ap-utilities/images/image_pull_push.sh $WORKING_DIR/rke2/rke2-install/rke2-utilities
   # rke2_installer.sh (spec 12) reuses its copy only when this record names its IMAGE_PULL_PUSH_REF, which is ours
   printf '%s\n' "$IMAGE_PULL_PUSH_REF" > $WORKING_DIR/rke2/rke2-install/rke2-utilities/.image_pull_push.sh.ref
@@ -3460,6 +3477,22 @@ find_longhorn_data () {
   )
 }
 
+check_longhorn_data_kept () {
+  # RKE2's uninstall deletes its own folders whole, with any Longhorn data inside them
+  local dir parent
+  for dir in "${LONGHORN_DATA[@]}"; do
+    for parent in "$RKE2_DATA" "$KUBELET_DATA" /var/lib/rancher/rke2 /var/lib/kubelet; do
+      while [[ "$parent" == */ ]]; do parent=${parent%/}; done
+      [[ "$parent" == /* ]] || continue
+      if [[ "$(readlink -m "$dir")/" == "$(readlink -m "$parent")/"* ]]; then
+        echo "Error: KEEP_LONGHORN_DATA=true can't keep $dir: it's inside $parent, which RKE2's uninstall deletes."
+        echo "  Nothing has been changed. Copy the data elsewhere first, or uninstall without KEEP_LONGHORN_DATA."
+        exit 1
+      fi
+    done
+  done
+}
+
 remove_longhorn_data () {
   # In Longhorn's default folder, everything. In a PVC_DATA folder only Longhorn's own entries, because other things may be
   # kept there. Another filesystem mounted inside is left alone, and a folder that is itself a mount or a link stays, empty.
@@ -3495,6 +3528,7 @@ run_uninstall_rke2 () {
   if [[ -z "$longhorn_line" ]]; then
     longhorn_line="No Longhorn data was found on this host."
   elif [[ "${KEEP_LONGHORN_DATA,,}" == "true" ]]; then
+    check_longhorn_data_kept
     longhorn_line="KEEP_LONGHORN_DATA=true: Longhorn's data stays on this host, in $longhorn_line."
   else
     longhorn_line="Longhorn's data on this host is deleted: $longhorn_line. KEEP_LONGHORN_DATA=true keeps it."
@@ -3856,6 +3890,12 @@ download_swfs () {
   fetch_subtool "$WORKING_DIR/ap-utilities/swfs/install-seaweedfs" \
     "$(subtool_url seaweedfs-installer "$SWFS_INSTALLER_REF" install-seaweedfs)" "$SWFS_INSTALLER_REF"
   cd $WORKING_DIR/ap-utilities/swfs
+  # 'save' packs all of utilities/, so an earlier offline-prep's images and files here would go into this bundle too:
+  # SeaweedFS's old images, and the sample image that was downloaded by default until v2.1.0 (F8, spec 34)
+  rm -f utilities/container_images_*.tar.gz
+  if [[ "$ARTIFACTS_TO_DOWNLOAD" != *jammy-server-cloudimg-amd64.img* ]]; then
+    rm -f utilities/artifacts/jammy-server-cloudimg-amd64.img
+  fi
   SWFS_IMAGE=$SWFS_IMAGE CADDY_IMAGE=$CADDY_IMAGE ARTIFACTS_TO_DOWNLOAD=$ARTIFACTS_TO_DOWNLOAD DEBUG=$DEBUG \
   LICENSE_OFFER_CONTACT="$LICENSE_OFFER_CONTACT" ./install-seaweedfs save
   cd $base_dir

@@ -55,3 +55,39 @@ bundle() { # the new bundle's RKE2 files, over those of an older one
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
+@test "F5: an older bundle's monitoring charts don't stay beside the new ones" {
+  bundle
+  mkdir -p "$WORKING_DIR/rke2/rke2-install/monitoring"
+  echo old > "$WORKING_DIR/rke2/rke2-install/monitoring/kube-prometheus-stack-84.5.0.tgz"
+  unpack_rke2_bundle
+  [ ! -e "$WORKING_DIR/rke2/rke2-install/monitoring/kube-prometheus-stack-84.5.0.tgz" ]
+}
+@test "F5: install ap-bundle's registry step works in a folder where only the bundle was unpacked" {
+  local src=$BATS_TEST_TMPDIR/src
+  mkdir -p "$src/rke2-install/rke2-utilities" "$WORKING_DIR/ap-utilities/images"
+  echo x > "$src/rke2-install/rke2-utilities/container_images_1.tar.gz"
+  tar czf "$WORKING_DIR/rke2/rke2-save.tar.gz" -C "$src" rke2-install
+  printf '#!/bin/bash\necho "IPP $*" >> "$STUB_LOG"\n' > "$WORKING_DIR/ap-utilities/images/image_pull_push.sh"
+  chmod +x "$WORKING_DIR/ap-utilities/images/image_pull_push.sh"
+  image_pull_push_check() { :; }; reg_ca_checksum() { echo same; }
+  STATE_DIR=$BATS_TEST_TMPDIR/state STATE_FILE=$STATE_DIR/state.env REGISTRY_INFO=reg.example:8443 REG_FQDN=reg.example
+  stub systemctl
+  install_reg_docker
+  called "IPP docker -f $WORKING_DIR/rke2/rke2-install/rke2-utilities/container_images_1.tar.gz"
+}
+@test "F8: a rebuilt bundle leaves out the old sample image and SeaweedFS's old images" {
+  AIR_GAPPED_MODE=0
+  fetch_subtool() { :; }
+  local u=$WORKING_DIR/ap-utilities/swfs/utilities
+  mkdir -p "$u/artifacts"
+  touch "$u/container_images_1.tar.gz" "$u/artifacts/jammy-server-cloudimg-amd64.img" "$u/artifacts/mine.iso"
+  printf '#!/bin/bash\nfind utilities -type f | sort | sed "s/^/PACKED /" >> "$STUB_LOG"\n' > "$WORKING_DIR/ap-utilities/swfs/install-seaweedfs"
+  chmod +x "$WORKING_DIR/ap-utilities/swfs/install-seaweedfs"
+  ARTIFACTS_TO_DOWNLOAD=""
+  download_swfs
+  [ "$(cat "$STUB_LOG")" = "PACKED utilities/artifacts/mine.iso" ]
+  touch "$u/artifacts/jammy-server-cloudimg-amd64.img"
+  ARTIFACTS_TO_DOWNLOAD=https://example.invalid/jammy-server-cloudimg-amd64.img
+  download_swfs
+  called "PACKED utilities/artifacts/jammy-server-cloudimg-amd64.img"
+}

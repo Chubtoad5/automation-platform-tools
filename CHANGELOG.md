@@ -26,7 +26,8 @@ Spec 34 (chubtoad-automation).
   `tar xzOf ap-offline.tar.gz ap-install/ap-utilities/swfs/seaweedfs-install.log | grep -c 'API Secret'`. If that prints
   1 or more, change that SeaweedFS's password and keys. A host that only ever built bundles has a harmless log.
 - **Air-gapped, `install velero`, `install monitoring` and `upgrade rke2` didn't unpack the bundle's RKE2 files.** In a new
-  folder they tried to go online; in an old one they used the previous bundle's files.
+  folder they tried to go online; in an old one they used the previous bundle's files. `install ap-bundle` and
+  `install ddpc-bundle -registry` failed in a new folder too.
 - **Settings in `inputs.env` that did nothing:** `ROTATE_CA`, `HARBOR_ALLOW_DOWNGRADE`, `HARBOR_DB_PASSWORD`,
   `HARBOR_FORCE_ONLINE` and `HARBOR_FORCE_REDEPLOY` for `install harbor`, and `HARBOR_VERSION`, `SWFS_IMAGE` and
   `CADDY_IMAGE` for `offline-prep`, which bundled the default versions.
@@ -36,7 +37,7 @@ Spec 34 (chubtoad-automation).
 ### Known problem
 - **Air-gapped, `push` and `install rke2 push` fail on a host without Docker** ("install_packages.sh: No such file or
   directory"), since v2.0.0. Install Docker from the bundle first, in `ap-install/ap-utilities/images`:
-  `sudo ./image_pull_push.sh docker -f container_images_*.tar.gz`. The fix belongs in rke2-installer, and comes with its
+  `sudo ./image_pull_push.sh docker -f "$(ls -t container_images_*.tar.gz | head -n 1)"`. The fix belongs in rke2-installer, and comes with its
   next release.
 
 ## v2.1.0 — 2026-12-13 — `upgrade dap` and `upgrade ddpc`
